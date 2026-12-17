@@ -26,6 +26,10 @@ final class Admin {
             'pixel'=>['Meta Pixel azonosító','123456789012345','/^[0-9]{5,25}$/D'],
             'ads'=>['Google Ads azonosító','AW-123456789','/^AW-[0-9]{5,20}$/D'],
             'label'=>['Ads vásárlási címke','Opcionális','/^[a-zA-Z0-9_-]{1,100}$/D'],
+            'merchant'=>['Merchant Center azonosító','Csak több Merchant Center-fiók esetén','/^[0-9]{3,20}$/D'],
+            'feed_country'=>['Feed országa','Alapból a bolt országa, például HU','/^[A-Z]{2}$/D'],
+            'feed_language'=>['Feed nyelve','Alapból a webhely nyelve, például HU','/^[A-Z]{2}$/D'],
+            'feed_label'=>['Merchant Center feedcímke (GA4-hez)','Alapból a feed országa','/^[A-Z0-9_-]{1,20}$/D'],
         ];
     }
 
@@ -33,15 +37,22 @@ final class Admin {
         return [
             'mp'=>'GA4 vásárlások és visszatérítések küldése a szerverről (AFW_GA_SECRET)',
             'capi'=>'Meta Conversions API a böngészős vásárlás mellett (AFW_META_TOKEN)',
+            'capi_funnel'=>'A vásárlás előtti öt Meta-eseményt is küldje el szerverről (CAPI és marketingengedély szükséges)',
             'enhanced'=>'Google Ads Enhanced Conversions a normalizált e-mail SHA-256 lenyomatával',
+            'enhanced_details'=>'Google Ads kiegészítő adatok az e-mail mellett (név és telefon SHA-256 lenyomata, irányítószám és ország eredeti formában)',
             'hold'=>'A fizetésre váró „on-hold” rendeléseket is tekintse vásárlásnak',
-            'ads_gross'=>'Google Ads közvetlen vásárlásnál a bruttó végösszeg szállítással és díjakkal',
-            'meta_gross'=>'Meta vásárlásnál a bruttó végösszeg szállítással és díjakkal',
             'matching'=>'Meta CAPI bővített egyeztetés a telefon, név, település, irányítószám, ország és ügyfélazonosító SHA-256 lenyomatával',
             'purge'=>'A bővítmény törlésekor a beállítások, mérési napló és rendelési mérési adatok végleges törlése',
             'profit'=>'A termékek árrésének küldése gross_profit néven a GA4 szerveres vásárlással',
         ];
     }
+
+    private static function values(): array {
+        return ['ga_value'=>'GA4 kiegészítő bruttó riportmező','ads_value'=>'Google Ads közvetlen vásárlás értéke','meta_value'=>'Meta vásárlás értéke'];
+    }
+
+    // Only these settings reach the cached HTML through window.afwConfig.
+    private const FRONTEND = ['mode','ga','pixel','ads','label','enhanced','capi','capi_funnel','merchant','feed_country','feed_language'];
 
     public static function save(): void {
         if (!current_user_can('manage_options')) {
@@ -49,6 +60,7 @@ final class Admin {
         }
         check_admin_referer('afw_update');
         global $wpdb;
+        $redirect = admin_url('admin.php?page='.self::PAGE.'&saved=1');
         if (!empty($_POST['retry'])) {
             $wpdb->query($wpdb->prepare("UPDATE ".Queue::table()." SET state='pending',attempts=0,due=%d WHERE id=%d AND state='failed' AND mode=%s",time(),absint($_POST['retry']),settings()['mode']));
             Queue::wake();
@@ -66,6 +78,9 @@ final class Admin {
             $new = ['mode'=>$mode];
             foreach (self::fields() as $key=>[$label,,$pattern]) {
                 $v = trim(sanitize_text_field(wp_unslash($_POST[$key] ?? '')));
+                if (in_array($key,['feed_country','feed_language','feed_label'],true)) {
+                    $v = strtoupper($v);
+                }
                 if ($v !== '' && !preg_match($pattern,$v)) {
                     wp_die(esc_html('Hibás mező – '.$label));
                 }
@@ -74,7 +89,26 @@ final class Admin {
             foreach (self::switches() as $key=>$label) {
                 $new[$key] = !empty($_POST[$key]);
             }
+            foreach (self::values() as $key=>$label) {
+                $basis = sanitize_key($_POST[$key] ?? 'net');
+                if (!isset(value_bases()[$basis])) {
+                    wp_die(esc_html('Hibás mező – '.$label));
+                }
+                $new[$key] = $basis;
+            }
+            if ($new['enhanced_details'] && !$new['enhanced']) {
+                wp_die('A kiegészítő Ads-adatokhoz engedélyezd a Google Ads Enhanced Conversions funkciót is.');
+            }
+            if ($new['capi_funnel'] && (!$new['capi'] || !$new['pixel'])) {
+                wp_die('A további Meta-eseményekhez Pixel azonosító és bekapcsolt Meta Conversions API szükséges.');
+            }
             if ($mode === 'live') {
+                if ($new['enhanced_details'] && !$new['enhanced']) {
+                wp_die('A kiegészítő Ads-adatokhoz engedélyezd a Google Ads Enhanced Conversions funkciót is.');
+            }
+            if ($new['capi_funnel'] && !function_exists('sodium_crypto_secretbox')) {
+                    wp_die('A Meta-események átmeneti tárolásához a PHP Sodium bővítmény szükséges.');
+                }
                 if (!$new['ga'] && !$new['pixel'] && !$new['ads']) {
                     wp_die('Éles méréshez legalább egy célazonosító kell.');
                 }
@@ -85,19 +119,44 @@ final class Admin {
                     wp_die('Ellenőrizd az Ads címkét, illetve az árréshez a GA4 szerveres küldést.');
                 }
             }
+            $old = settings();
             if (update_option('afw_settings',$new,false)) {
                 delete_option('afw_validation');
-                if (function_exists('rocket_clean_domain')) {
-                    rocket_clean_domain();
-                }
+                $redirect = add_query_arg('cache',self::apply_frontend($old,settings()),$redirect);
             }
         }
-        wp_safe_redirect(admin_url('admin.php?page='.self::PAGE.'&saved=1'));
+        wp_safe_redirect($redirect);
         exit;
     }
 
-    public static function check_feed(bool $catalog = false): void {
-        Feeds::check($catalog);
+    // Purging every page refills the caches from the origin, so only purge when cached HTML changes.
+    public static function apply_frontend(array $old,array $new): string {
+        foreach (self::FRONTEND as $key) {
+            if (($old[$key] ?? null) !== ($new[$key] ?? null)) {
+                return implode(',',purge_page_cache()) ?: 'manual';
+            }
+        }
+        return 'unchanged';
+    }
+
+    private static function cache_notice(string $done): string {
+        if ($done === 'unchanged') {
+            return 'A módosítás nem érinti a gyorsítótárazott oldalakat.';
+        }
+        $steps = array_flip(explode(',',$done));
+        $parts = array_intersect_key(['rocket'=>'WP Rocket','cdn'=>'CDN-ürítés kérése (Cloudflare-bővítmény vagy saját afw_purge_page_cache művelet)'],$steps);
+        $idle = isset($steps['cloudflare-idle'])
+            ? ' A Cloudflare-bővítmény nem ürít, mert az APO és a bővítmény saját gyorsítótára ki van kapcsolva, vagy nincs API-kulcs. Ha a HTML a CDN-en is tárolódik, ürítsd kézzel.'
+            : '';
+        if (!$parts) {
+            return ($idle ?: 'Nem található automatikus gyorsítótár-ürítés.').' A régi oldalak a korábbi beállítást hordozzák, ezért ürítsd a lap- és CDN-gyorsítótárat.';
+        }
+        $text = 'Gyorsítótár-ürítés elindítva · '.implode(', ',$parts).'.'.$idle;
+        return isset($parts['cdn']) || $idle ? $text : $text.' A CDN-gyorsítótárat ürítsd kézzel, ha a HTML-t ott is tárolod.';
+    }
+
+    public static function check_feed(bool $catalog = false): array {
+        return Feeds::check($catalog);
     }
 
     private static function validate_ga(): string {
@@ -204,6 +263,10 @@ final class Admin {
         $more = count($rows)>40;
         $rows = array_slice($rows,0,40);
         $overdue = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $table WHERE mode=%s AND state IN ('pending','working') AND due<%d",$s['mode'],time()-600));
+        if ($overdue) {
+            // A lost worker (fatal error, timeout, deleted action) must not wait for the next order.
+            Queue::wake();
+        }
         $last = (int)get_option('afw_last_run',0);
         $log = admin_url('admin.php?page='.self::PAGE);
         $counts = $wpdb->get_results($wpdb->prepare("SELECT state,COUNT(*) n FROM $table WHERE created>=%d AND mode=%s GROUP BY state",time()-30*DAY_IN_SECONDS,$s['mode']),OBJECT_K);
@@ -213,7 +276,7 @@ final class Admin {
         <div class="wrap afw">
         <h1>Google és Meta</h1>
         <p>Az elmúlt 30 nap eseményei · <?php echo esc_html(conflict() && $s['mode']==='live' ? 'PixelYourSite miatt szünetel' : ['live'=>'Éles','test'=>'Teszt','off'=>'Kikapcsolva'][$s['mode']]); ?></p>
-        <?php if (isset($_GET['saved'])) : ?><div class="notice notice-success is-dismissible"><p>A művelet sikerült. Beállításmódosítás után ürítsd a weboldal gyorsítótárát.</p></div><?php endif; ?>
+        <?php if (isset($_GET['saved'])) : ?><div class="notice notice-success is-dismissible"><p>A művelet sikerült.<?php if (isset($_GET['cache'])) { echo ' '.esc_html(self::cache_notice(sanitize_text_field(wp_unslash($_GET['cache'])))); } ?></p></div><?php endif; ?>
         <div class="afw-stats">
         <?php foreach (['rendered'=>'Böngészőnek átadva','test'=>'Szerverteszt','pending'=>'Várakozik','sent'=>'Sikeres HTTP-válasz','failed'=>'Hibás','review'=>'Egyeztetendő'] as $state=>$name) : ?>
         <div><strong><?php echo (int)($counts[$state]->n ?? 0); ?></strong><?php echo esc_html($name); ?></div>
@@ -231,11 +294,22 @@ final class Admin {
         <?php foreach (self::fields() as $key=>[$label,$sample]) : ?>
         <label><?php echo esc_html($label); ?><input name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr($s[$key]); ?>" placeholder="<?php echo esc_attr($sample); ?>"></label>
         <?php endforeach; ?>
-        <p>Az Ads vásárlási címkéjét hagyd üresen, ha csak GA4-importot használsz. Ugyanarra a vásárlásra egy elsődleges licitcélt válassz.</p>
+        <p>Az Ads vásárlási címkéjét hagyd üresen, ha csak GA4-importot használsz. Ugyanarra a vásárlásra egy elsődleges licitcélt válassz. A közvetlen Ads-vásárlás kosáradatokkal (tételek, kedvezmény, feed országa és nyelve) és új vásárló jelzéssel megy. A Merchant Center-azonosító csak akkor kell, ha ugyanaz a termék több Merchant Center-fiókban is szerepel.</p>
         <h2>Rendelések</h2>
         <?php foreach (self::switches() as $key=>$label) : ?>
         <label><input type="checkbox" name="<?php echo esc_attr($key); ?>" value="1" <?php checked($s[$key]); ?>> <?php echo esc_html($label); ?></label>
         <?php endforeach; ?>
+        <?php foreach (self::values() as $key=>$label) : ?>
+        <label><?php echo esc_html($label); ?> <select name="<?php echo esc_attr($key); ?>">
+        <?php foreach (value_bases() as $basis=>$title) :
+            if ($key === 'ga_value' && $basis === 'net') {
+                $title = 'Nincs (csak a szabványos nettó érték)';
+            }
+        ?>
+        <option value="<?php echo esc_attr($basis); ?>" <?php selected($s[$key],$basis); ?>><?php echo esc_html($title); ?></option>
+        <?php endforeach; ?></select></label>
+        <?php endforeach; ?>
+        <p>A GA4 és a belőle importált Ads-konverzió értéke mindig a kedvezménnyel csökkentett nettó termékérték. A választható bruttó mező külön mutató a vásárlásoknál és a jóváírásoknál. A közvetlen Ads-konverzió és a Meta értéke külön állítható. A választás a rendeléskor rögzül.</p>
         <p><?php echo esc_html('GA4 kulcs '.(secret('ga')?'beállítva':'hiányzik').' · Meta token '.(secret('meta')?'beállítva':'hiányzik')); ?></p>
         <button class="button button-primary">Beállítások mentése</button>
         </section></form>
@@ -243,6 +317,9 @@ final class Admin {
         <input type="hidden" name="action" value="afw_update">
         <?php wp_nonce_field('afw_update','_wpnonce',false); ?>
         <section><h2>Küldési sor</h2>
+        <?php if ($s['capi_funnel']) : ?>
+        <p>Vásárlás előtti Meta-események az elmúlt órában · <?php echo esc_html(MetaQueue::summary()); ?></p>
+        <?php endif; ?>
         <p>Legutóbbi feldolgozás · <?php echo esc_html($last ? wp_date('Y-m-d H:i',$last) : 'még nem futott'); ?>. Üres sor esetén nincs ütemezett küldés.</p>
         <?php if ($overdue) : ?><p><strong><?php echo (int)$overdue; ?> esemény legalább 10 perce késik. Ellenőrizd a WP-Cront és az afw_drain feladatot.</strong></p><?php endif; ?>
         <button class="button" name="wake" value="1">Függő küldések ütemezése</button>
@@ -251,7 +328,7 @@ final class Admin {
         <p><?php echo esc_html(get_option('afw_validation','')); ?></p>
         <?php endif; ?></section>
         <section><h2>Termékazonosítók</h2>
-        <p>A legutóbbi 100 mért rendelés összevetése a helyi Google és Facebook XML-fájlokkal.</p>
+        <p>A legutóbbi 100 mért rendelés vagy a teljes exportálható katalógus összevetése a helyi Google és Facebook XML-fájlokkal. A szabályok az XML Feeds exportját követik: készlet és utánrendelés a feed beállítása szerint, pozitív ár, kép, nem rejtett és nem jelszavas termék. A feed elkészülte után módosult tételek külön szerepelnek.</p>
         <?php foreach ((array)get_option('afw_check',[]) as $name=>$summary) : ?>
         <p><?php echo esc_html(ucfirst($name).' · '.$summary); ?></p>
         <?php endforeach; ?>

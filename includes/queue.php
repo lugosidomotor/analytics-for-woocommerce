@@ -18,12 +18,16 @@ final class Queue {
         add_action('deactivated_plugin',[self::class,'wake']);
         add_action('update_option_afw_settings',[self::class,'wake']);
         add_action('add_option_afw_settings',[self::class,'wake']);
-        add_action('action_scheduler_failed_execution',static function ($id) {
-            $action = \ActionScheduler::store()->fetch_action($id);
+        // Exceptions, fatal errors and timeouts all end a drain without its own reschedule.
+        $retry = static function ($id) {
+            $action = \ActionScheduler::store()->fetch_action((int)$id);
             if ($action->get_hook() === 'afw_drain') {
                 self::wake();
             }
-        });
+        };
+        foreach (['action_scheduler_failed_execution','action_scheduler_unexpected_shutdown','action_scheduler_failed_action'] as $hook) {
+            add_action($hook,$retry,10,1);
+        }
     }
 
     // Only on migration, configuration changes, inserts and worker completion.
@@ -41,13 +45,17 @@ final class Queue {
         if ($due === null) {
             return;
         }
-        $when = max(time()+2,(int)$due);
+        self::schedule('afw_drain',(int)$due);
+    }
+
+    public static function schedule(string $hook,int $due): void {
+        $when = max(time()+2,$due);
         $scheduled = as_get_scheduled_actions([
-            'hook'=>'afw_drain','group'=>'afw','status'=>'pending','per_page'=>1,
+            'hook'=>$hook,'group'=>'afw','status'=>'pending','per_page'=>1,
             'date'=>$when,'date_compare'=>'<=',
         ],'ids');
         if (!$scheduled) {
-            as_schedule_single_action($when,'afw_drain',[],'afw');
+            as_schedule_single_action($when,$hook,[],'afw');
         }
     }
 
@@ -124,6 +132,8 @@ final class Queue {
         } elseif ($wpdb->get_var("SELECT 1 FROM $table LIMIT 1")) {
             self::schedule_cleanup();
         }
+        // Daily safety net for open work whose worker was lost.
+        self::wake();
     }
 
     public static function add(int $id, string $channel, string $kind, int $source = 0): bool {
@@ -238,7 +248,7 @@ final class Queue {
         if (!$data || ($purchase && empty($data['items']))) {
             return ['skipped','missing_data'];
         }
-        if (!$purchase && !$data['value'] && !$data['shipping'] && !$data['tax']) {
+        if (!$purchase && !$data['value'] && !$data['shipping'] && !$data['tax'] && empty($data['fee_value']) && empty($data['gross_order_value'])) {
             return ['skipped','zero_balance'];
         }
         $ctx = $order->get_meta('_afw_context');
@@ -258,7 +268,10 @@ final class Queue {
                 'consent'=>['ad_user_data'=>$ads,'ad_personalization'=>$ads],
                 'events'=>[['name'=>$purchase ? 'purchase' : 'refund','params'=>$data]],
             ];
-            if ($purchase && !empty($ctx['fresh_campaign'])) {
+            // With auto-tagging the browser session already carries the click. A manual campaign
+            // must not override it, or the imported Ads conversion can lose its Google Ads click.
+            $tagged = array_intersect_key($ctx['campaign'] ?? [],array_flip(['gclid','gbraid','wbraid','dclid','gad_source','gad_campaignid']));
+            if ($purchase && !empty($ctx['fresh_campaign']) && !($tagged && isset($data['session_id']))) {
                 $campaign = [];
                 foreach (['source','medium','campaign','term','content','id'] as $field) {
                     if (isset($ctx['campaign']['utm_'.$field])) {
@@ -273,12 +286,6 @@ final class Queue {
                 }
             }
         } else {
-            $version = (string)apply_filters('afw_meta_api_version',self::META_VERSION);
-            if (!preg_match('/^v\d{1,3}\.\d{1,2}$/D',$version)) {
-                return ['failed','invalid_meta_version'];
-            }
-            $url = 'https://graph.facebook.com/'.$version.'/'.$row->destination.'/events';
-            $headers['Authorization'] = 'Bearer '.secret('meta');
             $email = Orders::email_hash($order);
             $user = array_filter([
                 'em'=>$email ? [$email] : [], 'fbp'=>$ctx['fbp'] ?? '', 'fbc'=>$ctx['fbc'] ?? '',
@@ -292,17 +299,35 @@ final class Queue {
             if (!$user) {
                 return ['skipped','no_match_data'];
             }
-            $body = ['data'=>[[
+            return self::meta([[
                 'event_name'=>'Purchase','event_time'=>(int)$row->created,'action_source'=>'website',
                 'event_source_url'=>wc_get_checkout_url(),'event_id'=>event_id($order->get_id()),
                 'user_data'=>$user,'custom_data'=>Events::meta($data),
-            ]]];
+            ]],$row->destination,$row->mode);
         }
+        return self::deliver($url,$headers,$body,$row->mode);
+    }
+
+    public static function meta(array $events,string $pixel,string $mode): array {
+        $version = (string)apply_filters('afw_meta_api_version',self::META_VERSION);
+        if (!preg_match('/^v\d{1,3}\.\d{1,2}$/D',$version)) {
+            return ['failed','invalid_meta_version'];
+        }
+        if (!active() || !server('meta') || $mode !== settings()['mode'] || $pixel !== destination('meta')
+            || !preg_match('/^[0-9]{5,25}$/D',$pixel) || ($mode === 'live' && !secret('meta'))) {
+            return ['failed','check_config'];
+        }
+        $url = 'https://graph.facebook.com/'.$version.'/'.$pixel.'/events';
+        $headers = ['Content-Type'=>'application/json','Authorization'=>'Bearer '.secret('meta')];
+        return self::deliver($url,$headers,['data'=>$events],$mode);
+    }
+
+    private static function deliver(string $url,array $headers,array $body,string $mode): array {
         $json = wp_json_encode($body);
         if (!$json) {
             return ['failed','json'];
         }
-        if ($row->mode === 'test') {
+        if ($mode === 'test') {
             return ['test','not_sent'];
         }
         $response = wp_safe_remote_post($url,['timeout'=>8,'redirection'=>0,'headers'=>$headers,'body'=>$json]);
@@ -311,8 +336,8 @@ final class Queue {
         }
         $code = wp_remote_retrieve_response_code($response);
         if ($code >= 200 && $code < 300) {
-            if ($channel === 'meta' && empty(json_decode(wp_remote_retrieve_body($response),true)['events_received'])) {
-                return ['failed','meta_not_accepted'];
+            if (isset($body['data']) && (int)(json_decode(wp_remote_retrieve_body($response),true)['events_received'] ?? 0) !== count($body['data'])) {
+                return ['pending','meta_count_mismatch'];
             }
             return ['sent','http_'.$code];
         }

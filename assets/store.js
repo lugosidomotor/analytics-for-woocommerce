@@ -26,7 +26,7 @@
   const page = location.origin + location.pathname;
   const utm = ['utm_id','utm_source','utm_campaign','utm_medium','utm_term','utm_content',
     'utm_source_platform','utm_creative_format','utm_marketing_tactic'];
-  const clicks = ['gclid','gbraid','wbraid','dclid','fbclid'];
+  const clicks = ['gclid','gbraid','wbraid','dclid','gad_source','gad_campaignid','fbclid'];
   const landingTime = Date.now();
   function campaignParams() {
     const safe = new URLSearchParams();
@@ -43,8 +43,23 @@
     }
     return safe;
   }
-  const preview = (channel, name, data) => {
-    if (test) window.dispatchEvent(new CustomEvent('afw:preview',{detail:{channel,name,data}}));
+  // Google also reads two non-campaign parameters from the page address: the site search
+  // term for search reports and srsltid for organic Shopping. Neither becomes a campaign cookie.
+  function pageParams() {
+    const safe = campaignParams();
+    if (c.page === 'receipt') return safe;
+    const params = new URLSearchParams(location.search);
+    const term = params.get('s');
+    if (live.analytics && term && term.length <= 100 && !/[\u0000-\u001f@]|wc_order_/i.test(term)
+      && (term.match(/\d/g) || []).length < 7) {
+      safe.set('s',term);
+    }
+    const listing = params.get('srsltid');
+    if (live.marketing && listing && /^[a-zA-Z0-9_.~-]{1,512}$/.test(listing)) safe.set('srsltid',listing);
+    return safe;
+  }
+  const preview = (channel, name, data, eventId = '') => {
+    if (test) window.dispatchEvent(new CustomEvent('afw:preview',{detail:{channel,name,data,eventId}}));
   };
   const tag = function () { if (!test) window.dataLayer.push(arguments); };
   const flags = grant => ({
@@ -66,7 +81,7 @@
         googleLoaded = true;
       }
       if (googleLoaded) {
-        const query = campaignParams().toString();
+        const query = pageParams().toString();
         tag('set',{page_location:page+(query?'?'+query:''),page_referrer:document.referrer.split(/[?#]/)[0]});
         tag('consent','update',flags(live));
         if (live.analytics && !old.analytics && c.ga) {
@@ -96,6 +111,73 @@
     } else if (metaLoaded && old.marketing !== live.marketing) {
       window.fbq('consent', live.marketing ? 'grant':'revoke');
     }
+  }
+  const funnel = c.funnel?.url ? c.funnel : null;
+  let viewProof = funnel?.view, checkoutProof = funnel?.checkout;
+  let pending = [], timer = null, visitor = '';
+  const sessionCookie = 'afw_meta_sid';
+  function uuid() {
+    const crypto = window.crypto;
+    if (crypto?.randomUUID) return crypto.randomUUID();
+    if (!crypto?.getRandomValues) return '';
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = Array.from(bytes,v=>v.toString(16).padStart(2,'0')).join('');
+    return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.+)$/,'$1-$2-$3-$4-$5');
+  }
+  async function postMeta(fields) {
+    const url = new URL(funnel.url,location.href);
+    if (url.origin !== location.origin) return;
+    const response = await fetch(url,{method:'POST',credentials:'same-origin',cache:'no-store',
+      keepalive:true,referrerPolicy:'origin',headers:{'X-AFW-Request':'1'},
+      body:new URLSearchParams({...fields,mode:c.mode})});
+    if (response.status >= 500) throw new Error('Temporary error');
+  }
+  function metaConsent() {
+    if (!funnel || !c.pixel) return;
+    const sid = read(sessionCookie);
+    if (live.marketing) {
+      visitor = /^[a-f0-9-]{36}$/i.test(sid) ? sid : uuid();
+      if (visitor) write(sessionCookie,visitor,3600);
+      return;
+    }
+    visitor = '';
+    pending = [];
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (sid) {
+      postMeta({revoke:sid}).catch(()=>{});
+      write(sessionCookie,'',0);
+    }
+  }
+  function flush() {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    const events = pending;
+    pending = [];
+    const sid = visitor;
+    if (!events.length || !live.marketing || !sid || read(sessionCookie) !== sid) return;
+    const batch = JSON.stringify(events);
+    // Retrying the identical request is safe: the UUID is also the database key.
+    postMeta({batch}).catch(()=>setTimeout(()=>{
+      if (live.marketing && sid === visitor && read(sessionCookie) === sid) postMeta({batch}).catch(()=>{});
+    },1500));
+  }
+  function mirror(name) {
+    if (!funnel || !visitor || !live.marketing || read(sessionCookie) !== visitor) return '';
+    const proof = {PageView:funnel.page,ViewContent:viewProof,InitiateCheckout:checkoutProof,AddPaymentInfo:checkoutProof}[name];
+    if (!proof || proof.length > 36000) return '';
+    const id = uuid();
+    if (!id) return '';
+    if (pending.length && (pending.length >= 10 || JSON.stringify(pending).length+proof.length > 38000)) flush();
+    pending.push({name,id,proof});
+    if (timer === null) timer = setTimeout(flush,650);
+    return id;
+  }
+  if (funnel) {
+    window.addEventListener('pagehide',flush);
+    document.addEventListener('visibilitychange',()=>{ if (document.visibilityState === 'hidden') flush(); });
   }
   const names = {page_view:'PageView',view_item:'ViewContent',add_to_cart:'AddToCart',
     begin_checkout:'InitiateCheckout',add_payment_info:'AddPaymentInfo',purchase:'Purchase'};
@@ -132,24 +214,28 @@
     }
     if (data.value != null) Object.assign(meta,{value:metaValue,currency:data.currency});
     if (data.transaction_id) meta.order_id = data.transaction_id;
-    preview('meta',names[name],meta);
+    if (!eventId && name !== 'add_to_cart' && name !== 'purchase') eventId = mirror(names[name]);
+    preview('meta',names[name],meta,eventId);
     if (!test) window.fbq('trackSingle',c.pixel,names[name],meta,eventId ? {eventID:eventId} : {});
   }
   function purchase(p) {
     if (!p?.data) return;
     emit('purchase',p.data,{analytics:!!p.ga,marketing:!!p.meta},'order',p.eventId,undefined,p.metaValue);
     if (live.marketing && c.ads && p.ads && c.label) {
+      // Google Ads reads cart data (items, discount, feed target) and new_customer from a purchase event.
       const data = {send_to:c.ads+'/'+c.label,value:p.adsValue ?? p.data.value,currency:p.data.currency,transaction_id:p.data.transaction_id};
-      if (p.email) tag('set','user_data',{sha256_email_address:p.email});
+      if (typeof p.newCustomer === 'boolean') data.new_customer = p.newCustomer;
+      if (p.adsCart?.items?.length) Object.assign(data,{items:p.adsCart.items,discount:p.adsCart.discount},c.feed || {});
+      if (p.userData) tag('set','user_data',p.userData);
       preview('ads','conversion',data);
-      tag('event','conversion',data);
-      if (p.email) tag('set','user_data',null);
+      tag('event','purchase',data);
+      if (p.userData) tag('set','user_data',null);
     }
   }
   async function request(body) {
     const url = new URL(c.endpoint,location.href);
     if (url.origin !== location.origin) return {};
-    const response = await fetch(url,{method:'POST',credentials:'same-origin',cache:'no-store',
+    const response = await fetch(url,{method:'POST',credentials:'same-origin',cache:'no-store',referrerPolicy:'origin',
       headers:{'X-AFW-Request':'1'},body:new URLSearchParams({...body,mode:c.mode})});
     if (response.status >= 500 || response.status === 429) throw new Error('Temporary error');
     if (!response.ok) return {};
@@ -161,7 +247,7 @@
     busy = true;
     try {
       const result = await request({});
-      for (const e of result.events || []) emit(e.name,e.data,e.consent);
+      for (const e of result.events || []) emit(e.name,e.data,e.consent,e.eventId || '',e.eventId || '');
     } catch { /* No effect on checkout. */ }
     finally {
       busy = false;
@@ -204,7 +290,10 @@
     if (c.page !== 'checkout' || (!live.analytics && !live.marketing)) return;
     const id = ++refreshId;
     refreshing = request({cart:'1'}).then(result=>{
-      if (id === refreshId && result.cart) c.cart = result.cart;
+      if (id === refreshId && result.cart) {
+        c.cart = result.cart;
+        checkoutProof = result.checkoutProof;
+      }
     }).catch(()=>{}).finally(()=>{ if (id === refreshId) refreshing = null; });
     return refreshing;
   }
@@ -248,8 +337,8 @@
     jQuery(document.body).on('added_to_cart removed_from_cart updated_wc_div',cartEvents)
       .on('updated_checkout updated_cart_totals applied_coupon_in_checkout removed_coupon_in_checkout applied_coupon removed_coupon',refreshCart)
       .on('found_variation',(_e,v)=>{
-        if (c.product && v.afw_item) { product = v.afw_item; showProduct(); }
-      }).on('reset_data',()=>{ product = c.product; });
+        if (c.product && v.afw_item) { product = v.afw_item; viewProof = v.afw_view; showProduct(); }
+      }).on('reset_data',()=>{ product = c.product; viewProof = funnel?.view; });
   }
   for (const event of ['wc-blocks_added_to_cart','wc-blocks_removed_from_cart']) {
     document.addEventListener(event,cartEvents);
@@ -300,6 +389,7 @@
     live.marketing = grants?.marketing === true;
     const changed = live.analytics !== old.analytics || live.marketing !== old.marketing;
     if (changed) receiptVersion++;
+    metaConsent();
     configure(old);
     campaigns();
     if ((!live.analytics || !c.ga) && (!live.marketing || (!c.pixel && !c.ads))) return;
