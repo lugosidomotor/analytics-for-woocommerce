@@ -154,11 +154,14 @@
     if (!p?.data) return;
     emit('purchase',p.data,{analytics:!!p.ga,marketing:!!p.meta},'order',p.eventId,undefined,p.metaValue);
     if (live.marketing && c.ads && p.ads && c.label) {
+      // Google Ads reads cart data (items, discount, feed target) and new_customer from a purchase event.
       const data = {send_to:c.ads+'/'+c.label,value:p.adsValue ?? p.data.value,currency:p.data.currency,transaction_id:p.data.transaction_id};
-      if (p.email) tag('set','user_data',{sha256_email_address:p.email});
+      if (typeof p.newCustomer === 'boolean') data.new_customer = p.newCustomer;
+      if (p.adsCart?.items?.length) Object.assign(data,{items:p.adsCart.items,discount:p.adsCart.discount},c.feed || {});
+      if (p.userData) tag('set','user_data',p.userData);
       preview('ads','conversion',data);
-      tag('event','conversion',data);
-      if (p.email) tag('set','user_data',null);
+      tag('event','purchase',data);
+      if (p.userData) tag('set','user_data',null);
     }
   }
   async function request(body) {

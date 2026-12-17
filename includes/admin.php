@@ -26,6 +26,9 @@ final class Admin {
             'pixel'=>['Meta Pixel azonosító','123456789012345','/^[0-9]{5,25}$/D'],
             'ads'=>['Google Ads azonosító','AW-123456789','/^AW-[0-9]{5,20}$/D'],
             'label'=>['Ads vásárlási címke','Opcionális','/^[a-zA-Z0-9_-]{1,100}$/D'],
+            'merchant'=>['Merchant Center azonosító','Csak több Merchant Center-fiók esetén','/^[0-9]{3,20}$/D'],
+            'feed_country'=>['Feed országa','Alapból a bolt országa, például HU','/^[A-Z]{2}$/D'],
+            'feed_language'=>['Feed nyelve','Alapból a webhely nyelve, például HU','/^[A-Z]{2}$/D'],
         ];
     }
 
@@ -33,7 +36,7 @@ final class Admin {
         return [
             'mp'=>'GA4 vásárlások és visszatérítések küldése a szerverről (AFW_GA_SECRET)',
             'capi'=>'Meta Conversions API a böngészős vásárlás mellett (AFW_META_TOKEN)',
-            'enhanced'=>'Google Ads Enhanced Conversions a normalizált e-mail SHA-256 lenyomatával',
+            'enhanced'=>'Google Ads Enhanced Conversions: e-mail, telefonszám, vezeték- és keresztnév SHA-256 lenyomata, valamint irányítószám és ország',
             'hold'=>'A fizetésre váró „on-hold” rendeléseket is tekintse vásárlásnak',
             'matching'=>'Meta CAPI bővített egyeztetés a telefon, név, település, irányítószám, ország és ügyfélazonosító SHA-256 lenyomatával',
             'purge'=>'A bővítmény törlésekor a beállítások, mérési napló és rendelési mérési adatok végleges törlése',
@@ -46,7 +49,7 @@ final class Admin {
     }
 
     // Only these settings reach the cached HTML through window.afwConfig.
-    private const FRONTEND = ['mode','ga','pixel','ads','label','enhanced'];
+    private const FRONTEND = ['mode','ga','pixel','ads','label','enhanced','merchant','feed_country','feed_language'];
 
     public static function save(): void {
         if (!current_user_can('manage_options')) {
@@ -72,6 +75,9 @@ final class Admin {
             $new = ['mode'=>$mode];
             foreach (self::fields() as $key=>[$label,,$pattern]) {
                 $v = trim(sanitize_text_field(wp_unslash($_POST[$key] ?? '')));
+                if (in_array($key,['feed_country','feed_language'],true)) {
+                    $v = strtoupper($v);
+                }
                 if ($v !== '' && !preg_match($pattern,$v)) {
                     wp_die(esc_html('Hibás mező – '.$label));
                 }
@@ -269,7 +275,7 @@ final class Admin {
         <?php foreach (self::fields() as $key=>[$label,$sample]) : ?>
         <label><?php echo esc_html($label); ?><input name="<?php echo esc_attr($key); ?>" value="<?php echo esc_attr($s[$key]); ?>" placeholder="<?php echo esc_attr($sample); ?>"></label>
         <?php endforeach; ?>
-        <p>Az Ads vásárlási címkéjét hagyd üresen, ha csak GA4-importot használsz. Ugyanarra a vásárlásra egy elsődleges licitcélt válassz.</p>
+        <p>Az Ads vásárlási címkéjét hagyd üresen, ha csak GA4-importot használsz. Ugyanarra a vásárlásra egy elsődleges licitcélt válassz. A közvetlen Ads-vásárlás kosáradatokkal (tételek, kedvezmény, feed országa és nyelve) és új vásárló jelzéssel megy. A Merchant Center-azonosító csak akkor kell, ha ugyanaz a termék több Merchant Center-fiókban is szerepel.</p>
         <h2>Rendelések</h2>
         <?php foreach (self::switches() as $key=>$label) : ?>
         <label><input type="checkbox" name="<?php echo esc_attr($key); ?>" value="1" <?php checked($s[$key]); ?>> <?php echo esc_html($label); ?></label>

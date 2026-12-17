@@ -28,7 +28,7 @@ The default purchase value is discounted net merchandise. Shipping, tax and fees
 == External services ==
 
 Live analytics uses Google Analytics after analytics consent. Advertising uses Google Ads and Meta Pixel after marketing consent.
-Browser and server events may include product IDs, transaction IDs, values, campaign and session information. Optional matching uses hashed contact data. Meta server events can include the IP address and user agent.
+Browser and server events may include product IDs, transaction IDs, values, campaign and session information, shipping and payment method IDs and whether the buyer is a new customer. Optional matching uses hashed contact data. Google Ads enhanced conversions add the unhashed postal code and country. Meta server events can include the IP address and user agent.
 An administrator can send a synthetic event to the Google validation endpoint in live mode.
 Google terms and privacy https://marketingplatform.google.com/about/analytics/terms/us/ and https://policies.google.com/privacy
 Meta terms and privacy https://www.facebook.com/legal/technology_terms and https://www.facebook.com/privacy/policy/
@@ -41,6 +41,9 @@ Meta terms and privacy https://www.facebook.com/legal/technology_terms and https
 * Feed check reads a single query and mirrors the exporter rules, stock settings and build time.
 * Site search terms, srsltid and Google Ads gad parameters reach GA. Auto-tagged sessions keep their click attribution.
 * Delivery restarts after fatal errors and timeouts. Receipts work without database lock support.
+* Google Ads conversions with cart data (items before discount, discount, feed country and language, optional Merchant Center ID) and new customer flag. GA4 gets customer_type and the feed target.
+* Enhanced conversions add phone, first and last name, postal code and country to the email.
+* GA4 item categories and brand follow the feed's primary category path and brand. Purchases add shipping_tier and payment_type.
 
 = 1.0.1 =
 * Campaign attribution, delayed payments, variable product lists, proportional refunds, on-demand delivery and expanded feed diagnostics.

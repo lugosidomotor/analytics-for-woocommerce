@@ -67,7 +67,7 @@ final class Storefront {
         }
         $s = settings();
         $config = [
-            'mode'=>$s['mode'],'ga'=>$s['ga'],'pixel'=>$s['pixel'],'ads'=>$s['ads'],'label'=>$s['label'],'enhanced'=>$s['enhanced'],
+            'mode'=>$s['mode'],'ga'=>$s['ga'],'pixel'=>$s['pixel'],'ads'=>$s['ads'],'label'=>$s['label'],'enhanced'=>$s['enhanced'],'feed'=>feed_target(),
             'endpoint'=>\WC_AJAX::get_endpoint('afw_events'),
             'currency'=>get_woocommerce_currency(),'decimals'=>wc_get_price_decimals(),
             'page'=>'other',
@@ -228,8 +228,8 @@ final class Storefront {
                 continue;
             }
             $result[$channel] = true;
-            if ($channel === 'ads' && settings()['enhanced'] && settings()['mode'] === 'live') {
-                $result['email'] = Orders::email_hash($order,true);
+            if ($channel === 'ads' && settings()['enhanced'] && settings()['mode'] === 'live' && ($user = Orders::google_user_data($order))) {
+                $result['userData'] = $user;
             }
         }
         if ($result) {
@@ -237,6 +237,13 @@ final class Storefront {
             foreach (['meta','ads'] as $channel) {
                 if (!empty($result[$channel])) {
                     $result[$channel.'Value'] = Events::conversion_value($order,$result['data'],$channel);
+                }
+            }
+            if (!empty($result['ads'])) {
+                $result['adsCart'] = Events::cart_data($order);
+                $known = $order->get_meta('_afw_context')['new_customer'] ?? null;
+                if (is_bool($known)) {
+                    $result['newCustomer'] = $known;
                 }
             }
             $result['eventId'] = event_id($order->get_id());

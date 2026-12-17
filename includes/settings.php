@@ -14,9 +14,22 @@ function settings(): array {
     }
     return $s + [
         'mode'=>'test', 'ga'=>'', 'pixel'=>'', 'ads'=>'', 'label'=>'',
+        'merchant'=>'', 'feed_country'=>'', 'feed_language'=>'',
         'mp'=>false, 'capi'=>false, 'enhanced'=>false, 'hold'=>false, 'profit'=>false,
         'matching'=>false, 'purge'=>false,
     ];
+}
+
+// Merchant Center target for conversions with cart data. Item IDs already match the feed.
+function feed_target(): array {
+    $s = settings();
+    $country = $s['feed_country'] ?: (function_exists('WC') && WC()->countries ? WC()->countries->get_base_country() : '');
+    $language = $s['feed_language'] ?: strtoupper(substr((string) get_locale(),0,2));
+    $target = ['aw_feed_country'=>strtoupper($country),'aw_feed_language'=>strtoupper($language)];
+    if ($s['merchant'] !== '') {
+        $target = ['aw_merchant_id'=>(int)$s['merchant']] + $target;
+    }
+    return array_filter($target);
 }
 
 // Purchase value sent to direct Google Ads conversions and Meta.

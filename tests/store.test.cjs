@@ -39,7 +39,9 @@ function setup(overrides={}, grants={}, result={}, env={}) {
     consent:detail=>handlers['afw:consent']({detail})};
 }
 const both = {analytics:true, marketing:true};
-const receipt = {purchase:{ga:true,meta:true,ads:true,data:{...basket,transaction_id:'1'},eventId:'stable',email:'abc'}};
+const receipt = {purchase:{ga:true,meta:true,ads:true,data:{...basket,transaction_id:'1'},eventId:'stable',
+  userData:{sha256_email_address:'abc',address:{sha256_first_name:'f',sha256_last_name:'l',postal_code:'1051',country:'HU'}},
+  adsCart:{items:[{id:'60031',quantity:1,price:255000}],discount:6000},newCustomer:false}};
 test('no trackers or receipt request before a choice',()=>{
   const t=setup({page:'receipt'});
   assert.equal(t.scripts.length+t.fetches.length+t.commands().length+t.calls.length,0);
@@ -63,14 +65,30 @@ test('Consent Mode default precedes config, revoke blocks subsequent events',()=
   assert.equal(t.calls.length+t.commands().length,count);
 });
 test('purchase uses distinct Ads conversion and Meta identity',async()=>{
-  const t=setup({page:'receipt',label:'checkout'},both,receipt);
+  const feed={aw_merchant_id:98765,aw_feed_country:'HU',aw_feed_language:'HU'};
+  const t=setup({page:'receipt',label:'checkout',feed},both,receipt);
   await new Promise(setImmediate);
   assert.equal(t.fetches.length,1);
   assert.equal(t.calls.find(a=>a[2]==='Purchase')[4].eventID,'stable');
-  assert.equal(t.commands().find(a=>a[1]==='conversion')[2].send_to,'AW-1234567/checkout');
-  assert.equal(t.commands().find(a=>a[1]==='purchase')[2].send_to,'G-TEST123456');
-  assert.equal(t.commands().find(a=>a[1]==='user_data')[2].sha256_email_address,'abc');
+  const purchases=t.commands().filter(a=>a[1]==='purchase');
+  assert.deepEqual([...purchases.map(a=>a[2].send_to)],['G-TEST123456','AW-1234567/checkout']);
+  const ads=purchases[1][2];
+  assert.deepEqual(JSON.parse(JSON.stringify({items:ads.items,discount:ads.discount,new_customer:ads.new_customer,value:ads.value,transaction_id:ads.transaction_id,
+    merchant:ads.aw_merchant_id,country:ads.aw_feed_country,language:ads.aw_feed_language})),
+    {items:[{id:'60031',quantity:1,price:255000}],discount:6000,new_customer:false,value:249000,transaction_id:'1',merchant:98765,country:'HU',language:'HU'});
+  assert.ok(!('items' in purchases[0][2]) || purchases[0][2].items[0].item_id==='60031');
+  const order=t.commands().map(a=>a[1]==='user_data' ? (a[2] ? 'set' : 'clear') : a[1]==='purchase' ? a[2].send_to : null).filter(Boolean);
+  assert.deepEqual([...order],['G-TEST123456','set','AW-1234567/checkout','clear']);
+  assert.equal(t.commands().find(a=>a[1]==='user_data')[2].address.postal_code,'1051');
   assert.ok(!JSON.stringify(t.commands()).includes('local-only'));
+});
+test('Ads purchase without cart data or customer history stays a plain conversion',async()=>{
+  const plain={purchase:{...receipt.purchase,adsCart:[],newCustomer:undefined,userData:undefined}};
+  const t=setup({page:'receipt',label:'checkout',feed:{aw_feed_country:'HU'}},both,plain);
+  await new Promise(setImmediate);
+  const ads=t.commands().find(a=>a[1]==='purchase'&&a[2].send_to.includes('/'))[2];
+  assert.ok(!('items' in ads) && !('new_customer' in ads) && !('aw_feed_country' in ads));
+  assert.equal(t.commands().filter(a=>a[1]==='user_data').length,0);
 });
 test('test mode previews without loading vendor scripts',async()=>{
   const t=setup({mode:'test',page:'receipt',label:'demo'},both,receipt);
@@ -166,7 +184,7 @@ test('gateway retries are bounded, stop after success or consent withdrawal',asy
     if(mode==='revoke') t.consent({});
     while (timers.length && count<8) await timers.shift()();
     assert.equal(count,{success:3,timeout:5,revoke:1}[mode]);
-    assert.equal(t.commands().filter(a=>a[1]==='conversion').length,Number(mode==='success'));
+    assert.equal(t.commands().filter(a=>a[1]==='purchase'&&a[2].send_to==='AW-1234567/ok').length,Number(mode==='success'));
   }
 });
 test('checkout step waits for updated coupon amount',async()=>{

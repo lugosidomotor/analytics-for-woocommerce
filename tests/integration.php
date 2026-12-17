@@ -92,7 +92,12 @@ Queue::drain();
 $r = Storefront::receipt($o,AFW\consent());
 check_afw(count($requests)===2 && $requests[0]['events'][0]['name']==='purchase' && $requests[0]['events'][0]['params']['transaction_id']===(string)$id,'mocked MP purchase');
 check_afw($requests[1]['data'][0]['event_id']===$r['eventId'] && $requests[1]['data'][0]['custom_data']['content_ids'][0]===(string)$v->get_id(),'shared Meta event ID and catalog ID');
-check_afw($r['email']===hash('sha256','testname@gmail.com') && !str_contains(json_encode($requests),'@'),'normalized matching, no raw email');
+check_afw($r['userData']===['sha256_email_address'=>hash('sha256','testname@gmail.com')] && !str_contains(json_encode($requests),'@'),'normalized matching, no raw email');
+check_afw($r['adsCart']['discount']==2000 && count($r['adsCart']['items'])===2 && $r['adsCart']['items'][0]['id']===(string)$v->get_id()
+    && $r['adsCart']['items'][0]['price']==20000 && $r['adsCart']['items'][0]['quantity']===2 && $r['newCustomer']===false,'Ads cart data before discount and returning customer');
+$params = $requests[0]['events'][0]['params'];
+check_afw($params['shipping_tier']==='flat_rate' && $params['customer_type']==='returning' && $params['aw_feed_country']===AFW\feed_target()['aw_feed_country']
+    && $params['aw_feed_label']===$params['aw_feed_country'] && !isset($params['payment_type']),'purchase details and GA4 cart data target');
 $refund = wc_create_refund(['order_id'=>$id,'amount'=>1200,'refund_payment'=>false]);
 check_afw(!is_wp_error($refund),'refund created');
 Orders::refund($id,$refund->get_id());
@@ -106,6 +111,8 @@ check_afw(count($requests)===3,'cancel grace period');
 $wpdb->query("UPDATE $table SET due=0 WHERE kind='cancel'");
 Queue::drain();
 check_afw(count($requests)===4 && $requests[3]['events'][0]['params']['value']==round(41000-$expected,wc_get_price_decimals()),'cancel remainder');
+$purchaseOnly = array_flip(['shipping_tier','payment_type','customer_type','aw_feed_country','aw_feed_label']);
+check_afw(!array_intersect_key($partial,$purchaseOnly) && !array_intersect_key($requests[3]['events'][0]['params'],$purchaseOnly),'refunds and cancellations carry no purchase-only fields');
 $_COOKIE['cookieyes-consent']='consent:yes,action:yes,analytics:yes,advertisement:no';
 $o = $make();
 $o->update_status('processing');
@@ -268,6 +275,67 @@ update_option('afw_settings',['mode'=>'test','ads_gross'=>true],false);
 $legacy=AFW\settings();
 update_option('afw_settings',$s,false);
 check_afw($legacy['ads_value']==='total' && $legacy['meta_value']==='net' && !isset($legacy['ads_gross']),'1.0.1 gross switch migrates');
+
+$tag = uniqid();
+$term = static fn(string $name,int $parent = 0,string $taxonomy = 'product_cat')=>(int)wp_insert_term($name,$taxonomy,['parent'=>$parent])['term_id'];
+$root = $term('Bútor '.$tag);
+$mid = $term('Kanapék '.$tag,$root);
+$leaf = $term('Sarokkanapék '.$tag,$mid);
+$sale = $term('Akció '.$tag);
+$brand = taxonomy_exists('product_brand') ? $term('Márka '.$tag,0,'product_brand') : 0;
+$categorized = static function () use ($leaf,$sale,$brand) {
+    $item = new WC_Product_Simple();
+    $item->set_name('Categorized');
+    $item->set_regular_price('5000');
+    $item->set_category_ids([$leaf,$sale]);
+    $item->save();
+    if ($brand) {
+        wp_set_object_terms($item->get_id(),[$brand],'product_brand');
+    }
+    return $item;
+};
+$deep = Events::item($categorized());
+check_afw($deep['item_category']==='Bútor '.$tag && $deep['item_category2']==='Kanapék '.$tag && $deep['item_category3']==='Sarokkanapék '.$tag
+    && (!$brand || $deep['item_brand']==='Márka '.$tag),'deepest category path and brand like the feed');
+update_option('xfw_category_map',[$mid=>['x'=>true]]);
+$flagged = Events::item($categorized());
+update_option('xfw_category_map',[$sale=>['g'=>'123']]);
+$mapped = Events::item($categorized());
+delete_option('xfw_category_map');
+$chosen = $categorized();
+update_post_meta($chosen->get_id(),'rank_math_primary_product_cat',$sale);
+$primary = Events::item(wc_get_product($chosen->get_id()));
+check_afw($flagged['item_category']==='Akció '.$tag && !isset($flagged['item_category2']) && $mapped['item_category']==='Akció '.$tag
+    && $primary['item_category']==='Akció '.$tag,'never-primary flag, mapped category and SEO primary category');
+
+$email = 'new.'.$tag.'@example.com';
+$fresh = wc_create_order();
+$fresh->set_billing_email($email);
+$fresh->add_product($p,1);
+$fresh->set_payment_method('cod');
+$fresh->calculate_totals(false);
+$fresh->save();
+$isNew = Orders::new_customer($fresh);
+$fresh->update_status('processing');
+$repeat = wc_create_order();
+$repeat->set_billing_email(strtoupper($email));
+$repeat->add_product($p,1);
+$repeat->save();
+$anonymous = wc_create_order();
+check_afw($isNew===true && Orders::new_customer($repeat)===false && Orders::new_customer($anonymous)===null,'new customer by paid order history');
+check_afw(Events::order($fresh)['payment_type']==='cod','payment type on purchase');
+$person = wc_create_order();
+$person->set_billing_email('Jo.Do+promo@GoogleMail.com');
+$person->set_billing_first_name(' Éva ');
+$person->set_billing_last_name('Kovács-Nagy');
+$person->set_billing_postcode(' 1051 ');
+$person->set_billing_country('HU');
+$person->set_billing_phone('06 30 123 4567');
+$phoneOnly = wc_create_order();
+$phoneOnly->set_billing_phone('+36 30 123 4567');
+check_afw(Orders::google_user_data($person)===['sha256_email_address'=>hash('sha256','jodo@googlemail.com'),
+    'address'=>['sha256_first_name'=>hash('sha256','éva'),'sha256_last_name'=>hash('sha256','kovács-nagy'),'postal_code'=>'1051','country'=>'HU'],
+    'sha256_phone_number'=>hash('sha256','+36301234567')] && Orders::google_user_data($phoneOnly)===[],'Google enhanced conversion normalization');
 check_afw(in_array('afw_purge_page_cache',apply_filters('cloudflare_purge_everything_actions',[]),true),'Cloudflare plugin purges with the page cache');
 $purged=0;
 $listener=static function () use (&$purged) { ++$purged; };

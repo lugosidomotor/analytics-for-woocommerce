@@ -16,15 +16,99 @@ final class Events {
         if ($variation) {
             $item['item_variant'] = wp_strip_all_tags(wc_get_formatted_variation($product, true, false, false));
         }
-        return self::categorize($item,($parent ?: $product)->get_id());
+        return $item + self::taxonomy(($parent ?: $product)->get_id());
     }
 
-    private static function categorize(array $item,int $id): array {
-        $cats = get_the_terms($id, 'product_cat');
-        if (is_array($cats) && $cats) {
-            $item['item_category'] = $cats[0]->name;
+    private static array $taxonomy = [];
+
+    // Category path (item_category … item_category5) and brand chosen like XML Feeds for WooCommerce,
+    // so GA4 item reports group products the same way as the feed's product_type and brand.
+    public static function taxonomy(int $id): array {
+        if (!isset(self::$taxonomy[$id])) {
+            $item = [];
+            foreach (array_slice(self::category_path($id),0,5) as $level=>$name) {
+                $item[$level ? 'item_category'.($level+1) : 'item_category'] = $name;
+            }
+            $brand = self::brand($id);
+            if ($brand !== '') {
+                $item['item_brand'] = $brand;
+            }
+            self::$taxonomy[$id] = (array) apply_filters('afw_item_taxonomy',$item,$id);
         }
-        return $item;
+        return self::$taxonomy[$id];
+    }
+
+    private static function plain(string $text,int $max = 100): string {
+        $text = html_entity_decode(html_entity_decode($text,ENT_QUOTES|ENT_HTML5,'UTF-8'),ENT_QUOTES|ENT_HTML5,'UTF-8');
+        $text = trim((string) preg_replace('/\s+/u',' ',str_replace("\xC2\xA0",' ',wp_strip_all_tags($text))));
+        return mb_substr($text,0,$max,'UTF-8');
+    }
+
+    // Mirrors the exporter: SEO primary category when eligible, otherwise mapped categories first,
+    // then the deepest. "Never primary" flags and, with the exporter active, express categories are skipped.
+    private static function category_path(int $id): array {
+        $terms = get_the_terms($id,'product_cat');
+        if (!is_array($terms) || !$terms) {
+            return [];
+        }
+        $map = (array) get_option('xfw_category_map',[]);
+        $express = [];
+        if (function_exists('xfw_slug_matches_express')) {
+            $xfw = (array) get_option('xfw_settings',[]) + ['exclude_express_from_primary'=>true,'express_slugs'=>'azonnal,expressz,raktar'];
+            if (!empty($xfw['exclude_express_from_primary'])) {
+                $express = array_filter(array_map('trim',explode(',',strtolower((string)$xfw['express_slugs']))));
+            }
+        }
+        $chains = $eligible = [];
+        foreach ($terms as $term) {
+            $chain = array_merge([(int)$term->term_id],array_map('intval',get_ancestors($term->term_id,'product_cat')));
+            $chains[(int)$term->term_id] = $chain;
+            $flagged = (bool) array_filter($chain,static fn($tid)=>!empty($map[$tid]['x']));
+            if (!$flagged && !($express && xfw_slug_matches_express([(string)$term->slug],$express))) {
+                $eligible[] = (int)$term->term_id;
+            }
+        }
+        $eligible = $eligible ?: array_keys($chains);
+        $primary = 0;
+        if (class_exists('\WPSEO_Primary_Term')) {
+            $primary = (int)(new \WPSEO_Primary_Term('product_cat',$id))->get_primary_term();
+        }
+        if ($primary <= 0) {
+            $primary = (int) get_post_meta($id,'rank_math_primary_product_cat',true);
+        }
+        $chosen = in_array($primary,$eligible,true) ? $primary : 0;
+        if (!$chosen) {
+            $best = null;
+            foreach ($eligible as $tid) {
+                $mapped = (bool) array_filter($chains[$tid],static fn($t)=>
+                    preg_replace('/\D+/','',(string)($map[$t]['g'] ?? '')) !== '' || trim((string)($map[$t]['a'] ?? '')) !== '');
+                $score = [$mapped ? 1 : 0,count($chains[$tid])];
+                if ($best === null || $score > $best) {
+                    $best = $score;
+                    $chosen = $tid;
+                }
+            }
+        }
+        $path = [];
+        foreach (array_reverse($chains[$chosen]) as $tid) {
+            $term = get_term($tid,'product_cat');
+            if ($term instanceof \WP_Term && ($name = self::plain($term->name)) !== '') {
+                $path[] = $name;
+            }
+        }
+        return $path;
+    }
+
+    private static function brand(int $id): string {
+        foreach (['product_brand','pa_marka','pa_gyarto','pa_brand','pwb-brand','yith_product_brand'] as $taxonomy) {
+            if (taxonomy_exists($taxonomy)) {
+                $terms = get_the_terms($id,$taxonomy);
+                if (is_array($terms) && $terms && ($brand = self::plain($terms[0]->name,70)) !== '') {
+                    return $brand;
+                }
+            }
+        }
+        return '';
     }
 
     public static function cart_item(array $line, ?int $quantity = null): array {
@@ -43,7 +127,14 @@ final class Events {
 
     // Use immutable line totals after discounts, even for deleted products.
     public static function order(\WC_Order $order, ?\WC_Order_Refund $refund = null): array {
-        return $refund ? self::reversal($order,$refund->get_id()) : self::lines($order);
+        return $refund ? self::reversal($order,$refund->get_id()) : self::lines($order) + self::purchase_details($order);
+    }
+
+    // Order amounts without items and purchase-only fields, the base of every reversal.
+    public static function totals(\WC_Order $order): array {
+        $left = self::lines($order);
+        unset($left['items'],$left['coupon']);
+        return $left;
     }
 
     private static function lines(\WC_Order $order, ?\WC_Order_Refund $refund = null): array {
@@ -70,7 +161,7 @@ final class Events {
             if (!$refund && $discount > 0) {
                 $item['discount'] = round($discount, 6);
             }
-            $items[] = self::categorize($item,(int)$line->get_product_id());
+            $items[] = $item + self::taxonomy((int)$line->get_product_id());
         }
         $data = self::basket($items, $order->get_currency());
         $data['value'] = round($amount,wc_get_price_decimals());
@@ -90,10 +181,58 @@ final class Events {
         return $data;
     }
 
+    // Purchase-only parameters. GA4 needs them registered as custom dimensions, except the
+    // aw_* cart data fields, which Google Ads reads from GA4-imported purchases.
+    private static function purchase_details(\WC_Order $order): array {
+        $details = [];
+        // Same identifiers as add_shipping_info and add_payment_info at checkout.
+        $shipping = array_map(static function ($line) {
+            $instance = (string)$line->get_instance_id();
+            return $line->get_method_id().($instance !== '' && $instance !== '0' ? ':'.$instance : '');
+        },$order->get_shipping_methods());
+        if ($shipping) {
+            $details['shipping_tier'] = substr(implode(',',$shipping),0,100);
+        }
+        if ($order->get_payment_method() !== '') {
+            $details['payment_type'] = substr($order->get_payment_method(),0,100);
+        }
+        $ctx = $order->get_meta('_afw_context');
+        if (is_bool($ctx['new_customer'] ?? null)) {
+            $details['customer_type'] = $ctx['new_customer'] ? 'new' : 'returning';
+        }
+        $feed = feed_target();
+        if (isset($feed['aw_feed_country'])) {
+            $feed['aw_feed_label'] = $feed['aw_feed_country'];
+        }
+        return $details + $feed;
+    }
+
+    private static function basis(\WC_Order $order,string $channel): string {
+        $ctx = $order->get_meta('_afw_context');
+        return $ctx[$channel.'_value'] ?? (!empty($ctx[$channel.'_gross']) ? 'total' : 'net');
+    }
+
+    // Conversions with cart data: unit price before order-level discounts, excluding tax and shipping,
+    // and the whole discount separately, so price × quantity − discount equals the net merchandise value.
+    public static function cart_data(\WC_Order $order): array {
+        $decimals = wc_get_price_decimals();
+        $items = [];
+        $discount = 0;
+        foreach ($order->get_items() as $line) {
+            $qty = abs((int)$line->get_quantity());
+            if (!$qty) {
+                continue;
+            }
+            $subtotal = (float)$line->get_subtotal();
+            $discount += max(0,$subtotal-(float)$line->get_total());
+            $items[] = ['id'=>(string)($line->get_variation_id() ?: $line->get_product_id()),'quantity'=>$qty,'price'=>round($subtotal/$qty,$decimals)];
+        }
+        return $items ? ['items'=>$items,'discount'=>round($discount,$decimals)] : [];
+    }
+
     // The basis is fixed at checkout. Orders captured by 1.0.1 carry a gross flag instead.
     public static function conversion_value(\WC_Order $order,array $data,string $channel): float {
-        $ctx = $order->get_meta('_afw_context');
-        $basis = $ctx[$channel.'_value'] ?? (!empty($ctx[$channel.'_gross']) ? 'total' : 'net');
+        $basis = self::basis($order,$channel);
         if ($basis === 'total') {
             return (float)$order->get_total();
         }
@@ -110,8 +249,7 @@ final class Events {
     // Woo stores manual amount-only credits as a gross payment with no tax breakdown.
     // Allocate against the outstanding components in creation order, including rounding.
     public static function reversal(\WC_Order $order,int $id): array {
-        $left = self::lines($order);
-        unset($left['items'],$left['coupon']);
+        $left = self::totals($order);
         $gross = (float)$order->get_total();
         $decimals = wc_get_price_decimals();
         $refunds = $order->get_refunds();
