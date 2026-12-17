@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# End-to-end smoke test against the isolated HTTP server, never a public domain.
+set -euo pipefail
+cd "$(dirname "$0")"
+./stack.sh wp eval '
+if (home_url() !== "http://localhost" || !WP_HTTP_BLOCK_EXTERNAL || AFW_GA_SECRET !== "test-only" || \AFW\settings()["mode"] !== "test") {
+    throw new Exception("Test store required.");
+}
+add_filter("pre_wp_mail","__return_true");
+$_COOKIE["cookieyes-consent"]="consent:yes,action:yes,analytics:yes,advertisement:yes";
+$p = new WC_Product_Simple();
+$p->set_name("HTTP test");
+$p->set_regular_price("3900");
+$p->save();
+$o = wc_create_order();
+$o->add_product($p,1);
+$o->calculate_totals();
+$o->save();
+\AFW\Orders::capture($o);
+$o->update_status("processing");
+file_put_contents("/tmp/afw-url",$o->get_checkout_order_received_url());
+file_put_contents("/tmp/afw-product",$p->get_id());
+file_put_contents("/tmp/afw-key",$o->get_order_key());'
+./stack.sh dc exec -T wp sh -se <<'SH'
+cd /tmp
+cookie='cookieyes-consent=consent:yes,action:yes,analytics:yes,advertisement:yes'
+api='http://localhost/?wc-ajax=afw_events'
+curl -fsS -b "$cookie" -c jar "http://localhost/?add-to-cart=$(cat afw-product)" -o home
+curl -fsS -X POST -H 'X-AFW-Request: 1' -H 'Origin: http://localhost' -b "$cookie" -b jar -c jar "$api" >cart
+grep -q '"name":"add_to_cart"' cart
+grep -q '"value":3900' cart
+curl -fsS -X POST -H 'X-AFW-Request: 1' -b "$cookie" -b jar "$api" | grep -q '"events":\[\]'
+echo 'ok Cart mutation delivered once'
+curl -fsSL "$(cat afw-url)" -o thankyou
+grep -q '"page":"receipt"' thankyou
+code=$(curl -sS -X POST -H 'X-AFW-Request: 1' -H 'Origin: https://unrelated.invalid' -b "$cookie" --data-urlencode 'key@afw-key' "$api" -o /dev/null -w '%{http_code}')
+test "$code" = 403
+echo 'ok Denied unrelated origin'
+for n in 1 2 3 4; do
+    curl -fsS -X POST -H 'X-AFW-Request: 1' -H 'Origin: http://localhost' -b "$cookie" --data-urlencode 'key@afw-key' "$api" >"afw-result-$n" &
+done
+wait
+php -r '
+$hits = 0;
+foreach (range(1,4) as $i) {
+    $data = json_decode(file_get_contents("afw-result-$i"), true, 512, JSON_THROW_ON_ERROR);
+    $p = $data["purchase"];
+    if ($p && (empty($p["ga"]) || empty($p["ads"]) || empty($p["meta"]) || $p["data"]["value"] != 3900)) exit(2);
+    if ($p) ++$hits;
+}
+if ($hits !== 1) exit(3);
+echo "ok One complete purchase from four concurrent HTTP requests\n";
+'
+SH

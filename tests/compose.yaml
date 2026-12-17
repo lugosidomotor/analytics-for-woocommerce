@@ -1,0 +1,35 @@
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+      MARIADB_DATABASE: wp
+      MARIADB_USER: wp
+      MARIADB_PASSWORD: disposable
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 5s
+      retries: 45
+  wp:
+    image: wordpress:php8.3-apache
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: wp
+      WORDPRESS_DB_PASSWORD: disposable
+      WORDPRESS_DB_NAME: wp
+      WORDPRESS_CONFIG_EXTRA: |
+        define('DISABLE_WP_CRON',true);
+        define('WP_HTTP_BLOCK_EXTERNAL',true);
+        define('WP_MEMORY_LIMIT','512M');
+        define('AFW_GA_SECRET','test-only');
+        define('AFW_META_TOKEN','test-only');
+    volumes:
+      - ${AFW_MOUNT:-../}:/var/www/html/wp-content/plugins/${AFW_DIR:-analytics-for-woocommerce}:ro
+      - ${WC_PATH:?Point WC_PATH to a local WooCommerce installation}:/var/www/html/wp-content/plugins/woocommerce:ro
+networks:
+  default:
+    internal: true

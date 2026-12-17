@@ -1,0 +1,18 @@
+name: Test and package
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: find . -name '*.php' -print0 | xargs -0 -n1 php -l
+      - run: node --test tests/store.test.cjs
+      - run: bash scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: analytics-for-woocommerce
+          path: dist/*.zip
