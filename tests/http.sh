@@ -31,6 +31,11 @@ grep -q '"name":"add_to_cart"' cart
 grep -q '"value":3900' cart
 curl -fsS -X POST -H 'X-AFW-Request: 1' -b "$cookie" -b jar "$api" | grep -q '"events":\[\]'
 echo 'ok Cart mutation delivered once'
+curl -fsS -X POST -H 'X-AFW-Request: 1' -b "$cookie" -b jar -d 'cart=1&mode=test' "$api" | grep -q '"value":3900'
+echo 'ok Fresh checkout snapshot'
+code=$(curl -sS -X POST -H 'X-AFW-Request: 1' -b "$cookie" -d 'mode=live' --data-urlencode 'key@afw-key' "$api" -o /dev/null -w '%{http_code}')
+test "$code" = 403
+echo 'ok Cached mode mismatch rejected'
 curl -fsSL "$(cat afw-url)" -o thankyou
 grep -q '"page":"receipt"' thankyou
 code=$(curl -sS -X POST -H 'X-AFW-Request: 1' -H 'Origin: https://unrelated.invalid' -b "$cookie" --data-urlencode 'key@afw-key' "$api" -o /dev/null -w '%{http_code}')

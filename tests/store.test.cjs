@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const src = fs.readFileSync(__dirname+'/../assets/store.js','utf8');
 const item = {item_id:'60031',price:249000,quantity:1};
 const basket = {value:249000,items:[item],currency:'HUF'};
-function setup(overrides={}, grants={}, result={}) {
+function setup(overrides={}, grants={}, result={}, env={}) {
   const calls = [], handlers = {}, scripts = [], previews = [], fetches = [], jquery = {};
   const root = {
     afwConfig:{mode:'live',ga:'G-TEST123456',ads:'AW-1234567',pixel:'123456789',currency:'HUF',endpoint:'/?wc-ajax=afw_events',...overrides},
@@ -13,13 +13,26 @@ function setup(overrides={}, grants={}, result={}) {
     fbq:(...args)=>calls.push(args), jQuery:()=>({on(name,fn){ jquery[name]=fn; return this; }})
   };
   const doc = {
-    cookie:'',referrer:'https://example.test/?ignore=1',head:{appendChild:s=>scripts.push(s.src)},
-    createElement:()=>({}),querySelectorAll:()=>[],querySelector:()=>null,addEventListener:(name,fn)=>{handlers[name]=fn;}
+    referrer:'https://example.test/?ignore=1',head:{appendChild:s=>scripts.push(s.src)},
+    createElement:()=>({}),querySelectorAll:sel=>sel==='[data-afw-item]' ? env.nodes||[] : [],querySelector:()=>null,addEventListener:(name,fn)=>{
+      const previous=handlers[name];
+      handlers[name]=previous ? event=>{previous(event);return fn(event);} : fn;
+    }
   };
+  const jar = env.jar || new Map();
+  Object.defineProperty(doc,'cookie',{
+    get:()=>[...jar].map(pair=>pair.join('=')).join('; '),
+    set:line=>{
+      const [pair,...options]=line.split('; ');
+      const [key,...value]=pair.split('=');
+      if (options.includes('Max-Age=0')) jar.delete(key);
+      else jar.set(key,value.join('='));
+    }
+  });
   vm.runInNewContext(src,{window:root,document:doc,jQuery:root.jQuery,
-    CustomEvent:class {constructor(k,v){this.detail=v.detail;}},URL,URLSearchParams,setTimeout,
-    location:new URL('https://store.test/checkout/order-received/1/?key=local-only'),
-    fetch:async (url,args)=>{fetches.push([url,args]);return {ok:true,json:async()=>result};}
+    CustomEvent:class {constructor(k,v){this.detail=v.detail;}},URL,URLSearchParams,setTimeout:env.timer||setTimeout,
+    location:new URL(env.url||'https://store.test/checkout/order-received/1/?key=local-only'),
+    fetch:async (url,args)=>{fetches.push([url,args]);return {ok:true,json:async()=>typeof result==='function'?result():result};}
   });
   const commands = ()=>(root.dataLayer||[]).map(x=>Array.from(x));
   return {calls,scripts,previews,fetches,handlers,jquery,doc,commands,
@@ -63,7 +76,7 @@ test('test mode previews without loading vendor scripts',async()=>{
   const t=setup({mode:'test',page:'receipt',label:'demo'},both,receipt);
   await new Promise(setImmediate);
   assert.equal(t.scripts.length+t.calls.length+t.commands().length,0);
-  assert.deepEqual(t.previews.map(x=>x.name),['page_view','PageView','purchase','Purchase','conversion']);
+  assert.deepEqual(t.previews.map(x=>x.name),['page_view','page_view','PageView','purchase','Purchase','conversion']);
 });
 test('only submit selected payment and shipping once per method',()=>{
   const t=setup({page:'checkout',cart:basket},both);
@@ -87,4 +100,58 @@ test('CookieYes grants can change after the page opens',async()=>{
   await new Promise(r=>setTimeout(r,10));
   assert.equal(t.scripts.length,1);
   assert.equal(t.calls.length,0);
+});
+
+test('campaign allowlist preserves attribution and excludes secrets, even on receipt',()=>{
+  const url='https://store.test/?utm_source=google&utm_campaign=A%7CB%2FC%2B%28X%29%2C&gclid=AdClick&email=test@example.com&key=secret&utm_term=wc_order_abc#token';
+  const page=t=>t.commands().find(a=>a[0]==='set')[1].page_location;
+  const t=setup({enhanced:true},both,{}, {url});
+  assert.equal(page(t),'https://store.test/?utm_source=google&utm_campaign=A%7CB%2FC%2B%28X%29%2C&gclid=AdClick');
+  assert.equal(page(setup({}, {analytics:true},{},{url})).includes('gclid'),false);
+  assert.equal(page(setup({page:'receipt'},both,{},{url})),'https://store.test/');
+  assert.equal(t.commands().find(a=>a[0]==='config'&&a[1].startsWith('AW-'))[2].allow_enhanced_conversions,true);
+  assert.equal(t.commands().filter(a=>a[1]==='page_view'&&a[2].send_to.startsWith('AW-')).length,1);
+});
+test('new campaign replaces the complete last touch, preserves first, clears on revoke',()=>{
+  const jar = new Map(), id='f'.repeat(370);
+  setup({},both,{}, {jar,url:'https://store.test/?utm_source=facebook&utm_campaign=x&fbclid='+id});
+  assert.equal(jar.get('afw_fbclid'),id);
+  assert.match(jar.get('afw_fbtime'),/^\d{13}$/);
+  const t=setup({},both,{}, {jar,url:'https://store.test/?utm_source=newsletter&utm_medium=email'});
+  assert.equal(jar.get('afw_utm_source'),'newsletter');
+  assert.equal(jar.get('afw_first_utm_campaign'),'x');
+  assert.ok(!jar.has('afw_utm_campaign')&&!jar.has('afw_fbclid'));
+  t.consent({});
+  assert.equal(jar.size,0);
+});
+test('Ads only gets matching offers, GA keeps parents and Block clicks',()=>{
+  const nodes=[{dataset:{afwGroup:'1',afwItem:'{"item_id":"parent"}'}},{dataset:{afwItem:JSON.stringify(item)}}];
+  const t=setup({},both,{},{nodes});
+  const lists=t.commands().filter(a=>a[1]==='view_item_list');
+  assert.equal(lists[0][2].items.length,2);
+  assert.equal(lists[1][2].items.length,1);
+  assert.equal(lists[1][2].items[0].id,'60031');
+  t.handlers.click({target:{closest:sel=>sel.includes('wc-block-product')?nodes[0]:sel==='a'}});
+  assert.equal(t.commands().find(a=>a[1]==='select_item')[2].items[0].item_id,'parent');
+  const group=setup({},both,{},{nodes:nodes.slice(0,1)});
+  assert.equal(group.commands().filter(a=>a[1]==='view_item_list').length,1);
+});
+test('gateway retries are bounded, stop after success or consent withdrawal',async()=>{
+  for (const mode of ['success','timeout','revoke']) {
+    const timers=[];
+    const timer=fn=>timers.push(fn);
+    let count=0;
+    const t=setup({page:'receipt',label:'ok'},both,()=>++count===3&&mode==='success'?receipt:{purchase:{pending:true}},{timer});
+    await new Promise(setImmediate);
+    if(mode==='revoke') t.consent({});
+    while (timers.length && count<8) await timers.shift()();
+    assert.equal(count,{success:3,timeout:5,revoke:1}[mode]);
+    assert.equal(t.commands().filter(a=>a[1]==='conversion').length,Number(mode==='success'));
+  }
+});
+test('checkout step waits for updated coupon amount',async()=>{
+  const t=setup({page:'checkout',cart:basket},both,{cart:{...basket,value:1000}});
+  t.jquery[Object.keys(t.jquery).find(k=>k.includes('updated_checkout'))]();
+  await t.handlers.change({target:{name:'payment_method',value:'cash',checked:true}});
+  assert.equal(t.commands().find(a=>a[1]==='add_payment_info')[2].value,1000);
 });

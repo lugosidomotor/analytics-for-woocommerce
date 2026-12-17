@@ -14,7 +14,7 @@ final class Admin {
         add_action('admin_post_afw_update',[self::class,'save']);
         add_action('woocommerce_admin_order_data_after_order_details',[self::class,'order']);
         add_action('admin_notices',static function () {
-            if (conflict() && current_user_can('manage_options')) {
+            if (conflict() && settings()['mode'] === 'live' && current_user_can('manage_options')) {
                 echo '<div class="notice notice-warning"><p>Analytics for WooCommerce szünetel, mert a PixelYourSite aktív. Az átállás előtt ellenőrizd a mérési beállításokat.</p></div>';
             }
         });
@@ -35,6 +35,10 @@ final class Admin {
             'capi'=>'Meta Conversions API a böngészős vásárlás mellett (AFW_META_TOKEN)',
             'enhanced'=>'Google Ads Enhanced Conversions a normalizált e-mail SHA-256 lenyomatával',
             'hold'=>'A fizetésre váró „on-hold” rendeléseket is tekintse vásárlásnak',
+            'ads_gross'=>'Google Ads közvetlen vásárlásnál a bruttó végösszeg szállítással és díjakkal',
+            'meta_gross'=>'Meta vásárlásnál a bruttó végösszeg szállítással és díjakkal',
+            'matching'=>'Meta CAPI bővített egyeztetés a telefon, név, település, irányítószám, ország és ügyfélazonosító SHA-256 lenyomatával',
+            'purge'=>'A bővítmény törlésekor a beállítások, mérési napló és rendelési mérési adatok végleges törlése',
             'profit'=>'A termékek árrésének küldése gross_profit néven a GA4 szerveres vásárlással',
         ];
     }
@@ -47,8 +51,13 @@ final class Admin {
         global $wpdb;
         if (!empty($_POST['retry'])) {
             $wpdb->query($wpdb->prepare("UPDATE ".Queue::table()." SET state='pending',attempts=0,due=%d WHERE id=%d AND state='failed' AND mode=%s",time(),absint($_POST['retry']),settings()['mode']));
+            Queue::wake();
         } elseif (isset($_POST['check_feed'])) {
-            self::check_feed();
+            self::check_feed($_POST['check_feed'] === 'catalog');
+        } elseif (isset($_POST['validate_ga'])) {
+            update_option('afw_validation',self::validate_ga(),false);
+        } elseif (isset($_POST['wake'])) {
+            Queue::wake();
         } else {
             $mode = sanitize_key($_POST['mode'] ?? '');
             if (!in_array($mode,['off','test','live'],true)) {
@@ -76,53 +85,37 @@ final class Admin {
                     wp_die('Ellenőrizd az Ads címkét, illetve az árréshez a GA4 szerveres küldést.');
                 }
             }
-            update_option('afw_settings',$new,false);
+            if (update_option('afw_settings',$new,false)) {
+                delete_option('afw_validation');
+                if (function_exists('rocket_clean_domain')) {
+                    rocket_clean_domain();
+                }
+            }
         }
         wp_safe_redirect(admin_url('admin.php?page='.self::PAGE.'&saved=1'));
         exit;
     }
 
-    // Only the two local export files of XML Feeds for WooCommerce are read.
-    public static function check_feed(): void {
-        global $wpdb;
-        $ids = $wpdb->get_col('SELECT DISTINCT order_id FROM '.Queue::table().$wpdb->prepare(' WHERE mode=%s ORDER BY order_id DESC LIMIT 100',settings()['mode']));
-        $items = [];
-        foreach ($ids as $id) {
-            $order = wc_get_order($id);
-            if ($order instanceof \WC_Order) {
-                foreach ($order->get_items() as $line) {
-                    $items[(string) ($line->get_variation_id() ?: $line->get_product_id())] = true;
-                }
-            }
+    public static function check_feed(bool $catalog = false): void {
+        Feeds::check($catalog);
+    }
+
+    private static function validate_ga(): string {
+        if (!active() || settings()['mode'] !== 'live' || !destination('ga') || !secret('ga')) {
+            return 'Az ellenőrzéshez aktív éles mód, GA4 azonosító és kulcs szükséges.';
         }
-        $summary = [];
-        foreach (['google','facebook'] as $name) {
-            $file = wp_get_upload_dir()['basedir'].'/xml-feeds/'.$name.'.xml';
-            $summary[$name] = 'A helyi XML nem érhető el vagy az XMLReader hiányzik.';
-            if (!class_exists('\XMLReader') || !is_readable($file)) {
-                continue;
-            }
-            $reader = new \XMLReader();
-            if (!@$reader->open($file,null,LIBXML_NONET|LIBXML_NOERROR|LIBXML_NOWARNING)) {
-                continue;
-            }
-            $missing = $items;
-            $count = 0;
-            $complete = false;
-            while ($reader->read()) {
-                if ($reader->nodeType === \XMLReader::ELEMENT && $reader->localName === 'id' && $reader->namespaceURI === 'http://base.google.com/ns/1.0') {
-                    unset($missing[trim($reader->readString())]);
-                    ++$count;
-                }
-                if ($reader->nodeType === \XMLReader::END_ELEMENT && $reader->localName === 'rss') {
-                    $complete = true;
-                }
-            }
-            $reader->close();
-            $summary[$name] = !$complete || !$count ? 'Hiányos XML.' :
-                sprintf('%d ajánlat · %d ellenőrzött termék · %d hiányzó ID. %s',$count,count($items),count($missing),implode(', ',array_slice(array_keys($missing),0,30)));
+        $url = 'https://www.google-analytics.com/debug/mp/collect?measurement_id='.rawurlencode(destination('ga')).'&api_secret='.rawurlencode(secret('ga'));
+        $response = wp_safe_remote_post($url,[
+            'timeout'=>8,'redirection'=>0,'headers'=>['Content-Type'=>'application/json'],
+            'body'=>wp_json_encode(['client_id'=>'100.100','validation_behavior'=>'ENFORCE_RECOMMENDATIONS',
+                'events'=>[['name'=>'purchase','params'=>['transaction_id'=>'afw-validation','currency'=>'HUF','value'=>1,
+                    'items'=>[['item_id'=>'test','price'=>1,'quantity'=>1]]]]]]),
+        ]);
+        $messages = json_decode(wp_remote_retrieve_body($response),true)['validationMessages'] ?? null;
+        if (wp_remote_retrieve_response_code($response) !== 200 || !is_array($messages)) {
+            return 'Nem érkezett érvényes ellenőrzési válasz.';
         }
-        update_option('afw_check',$summary,false);
+        return $messages ? 'Jelzett formai hibák száma · '.count($messages) : 'A minta formátuma megfelelő. A kulcs érvényességét ez a próba nem igazolja.';
     }
 
     public static function report(): void {
@@ -142,6 +135,7 @@ final class Admin {
                 'type'=>'shop_order','date_created'=>'>='.(time()-30*DAY_IN_SECONDS),
                 'limit'=>50,'page'=>$page++,'orderby'=>'ID','order'=>'ASC',
             ]);
+            $states = Queue::states(array_map(static fn($o)=>$o->get_id(),$orders));
             foreach ($orders as $order) {
                 $id = $order->get_id();
                 $context = $order->get_meta('_afw_context');
@@ -150,11 +144,11 @@ final class Admin {
                 }
                 $data = Events::order($order);
                 $line = [
-                    $id,$order->get_date_created()->date('Y-m-d H:i:s'),$order->get_status(),$order->get_currency(),
+                    $id,$order->get_date_created()?->date('Y-m-d H:i:s') ?? '',$order->get_status(),$order->get_currency(),
                     $data['value'],$data['shipping'],$data['tax'],$order->get_total_refunded(),
                     settings()['profit'] ? Events::margin($order) : '',
-                    Queue::exists($id,'ga','purchase') ?: Queue::exists($id,'ga','browser'),
-                    Queue::exists($id,'meta','purchase'),Queue::exists($id,'meta','browser'),Queue::exists($id,'ads','browser'),
+                    $states[$id]['ga_purchase'] ?? $states[$id]['ga_browser'] ?? '',
+                    $states[$id]['meta_purchase'] ?? '',$states[$id]['meta_browser'] ?? '',$states[$id]['ads_browser'] ?? '',
                     implode(', ',array_column($data['items'],'item_id')),
                 ];
                 foreach ($line as &$field) {
@@ -203,17 +197,25 @@ final class Admin {
         global $wpdb;
         $s = settings();
         $table = Queue::table();
-        $rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM $table WHERE mode=%s ORDER BY id DESC LIMIT 40",$s['mode']));
+        $issues = isset($_GET['issues']);
+        $filter = $issues ? " AND state IN ('failed','review')" : '';
+        $page = max(1,absint($_GET['afw_page'] ?? 1));
+        $rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM $table WHERE mode=%s $filter ORDER BY id DESC LIMIT 41 OFFSET %d",$s['mode'],40*($page-1)));
+        $more = count($rows)>40;
+        $rows = array_slice($rows,0,40);
+        $overdue = $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM $table WHERE mode=%s AND state IN ('pending','working') AND due<%d",$s['mode'],time()-600));
+        $last = (int)get_option('afw_last_run',0);
+        $log = admin_url('admin.php?page='.self::PAGE);
         $counts = $wpdb->get_results($wpdb->prepare("SELECT state,COUNT(*) n FROM $table WHERE created>=%d AND mode=%s GROUP BY state",time()-30*DAY_IN_SECONDS,$s['mode']),OBJECT_K);
         $url = admin_url('admin-post.php');
         wp_enqueue_style('afw-admin',plugins_url('assets/admin.css',FILE),[],VERSION);
         ?>
         <div class="wrap afw">
         <h1>Google és Meta</h1>
-        <p>Az elmúlt 30 nap eseményei · <?php echo esc_html(conflict() ? 'PixelYourSite miatt szünetel' : ['live'=>'Éles','test'=>'Teszt','off'=>'Kikapcsolva'][$s['mode']]); ?></p>
+        <p>Az elmúlt 30 nap eseményei · <?php echo esc_html(conflict() && $s['mode']==='live' ? 'PixelYourSite miatt szünetel' : ['live'=>'Éles','test'=>'Teszt','off'=>'Kikapcsolva'][$s['mode']]); ?></p>
         <?php if (isset($_GET['saved'])) : ?><div class="notice notice-success is-dismissible"><p>A művelet sikerült. Beállításmódosítás után ürítsd a weboldal gyorsítótárát.</p></div><?php endif; ?>
         <div class="afw-stats">
-        <?php foreach (['rendered'=>'Böngészőnek átadva','test'=>'Szerverteszt','pending'=>'Várakozik','sent'=>'API elfogadta','failed'=>'Hibás'] as $state=>$name) : ?>
+        <?php foreach (['rendered'=>'Böngészőnek átadva','test'=>'Szerverteszt','pending'=>'Várakozik','sent'=>'Sikeres HTTP-válasz','failed'=>'Hibás','review'=>'Egyeztetendő'] as $state=>$name) : ?>
         <div><strong><?php echo (int)($counts[$state]->n ?? 0); ?></strong><?php echo esc_html($name); ?></div>
         <?php endforeach; ?>
         </div>
@@ -240,13 +242,24 @@ final class Admin {
         <form method="post" action="<?php echo esc_url($url); ?>">
         <input type="hidden" name="action" value="afw_update">
         <?php wp_nonce_field('afw_update','_wpnonce',false); ?>
+        <section><h2>Küldési sor</h2>
+        <p>Legutóbbi feldolgozás · <?php echo esc_html($last ? wp_date('Y-m-d H:i',$last) : 'még nem futott'); ?>. Üres sor esetén nincs ütemezett küldés.</p>
+        <?php if ($overdue) : ?><p><strong><?php echo (int)$overdue; ?> esemény legalább 10 perce késik. Ellenőrizd a WP-Cront és az afw_drain feladatot.</strong></p><?php endif; ?>
+        <button class="button" name="wake" value="1">Függő küldések ütemezése</button>
+        <?php if ($s['mode']==='live' && active() && $s['ga'] && secret('ga')) : ?>
+        <button class="button" name="validate_ga" value="1">Minta ellenőrzése a Google validációs végpontján</button>
+        <p><?php echo esc_html(get_option('afw_validation','')); ?></p>
+        <?php endif; ?></section>
         <section><h2>Termékazonosítók</h2>
         <p>A legutóbbi 100 mért rendelés összevetése a helyi Google és Facebook XML-fájlokkal.</p>
         <?php foreach ((array)get_option('afw_check',[]) as $name=>$summary) : ?>
         <p><?php echo esc_html(ucfirst($name).' · '.$summary); ?></p>
         <?php endforeach; ?>
-        <button name="check_feed" value="1" class="button">Feedek ellenőrzése</button></section>
-        <section><h2>Utolsó 40 esemény</h2>
+        <button name="check_feed" value="1" class="button">Utolsó 100 mért rendelés</button>
+        <button name="check_feed" value="catalog" class="button">Teljes megvásárolható katalógus és csoportazonosítók</button></section>
+        <section><h2>Küldési napló</h2>
+        <a class="button" href="<?php echo esc_url($log); ?>">Összes esemény</a>
+        <a class="button" href="<?php echo esc_url($log.'&issues=1'); ?>">Hibás és egyeztetendő</a>
         <a class="button" href="<?php echo esc_url(wp_nonce_url(admin_url('admin-post.php?action=afw_report'),'afw_report')); ?>">30 nap rendelései és mérési állapotai (CSV)</a>
         <p>A böngészőnek átadott adat és a sikeres HTTP-válasz még nem igazolja a hirdetési fiókban megjelent konverziót.</p>
         <table class="widefat striped"><thead><tr><th>Rendelés</th><th>Időpont</th><th>Csatorna</th><th>Esemény</th><th>Állapot</th><th>Kísérlet</th><th>Eredmény</th></tr></thead><tbody>
@@ -256,7 +269,11 @@ final class Admin {
         <td><?php echo (int)$row->attempts; ?></td><td><?php echo esc_html($row->result); ?>
         <?php if ($row->state === 'failed') : ?><button class="button button-small" name="retry" value="<?php echo (int)$row->id; ?>">Újrapróbálás</button><?php endif; ?></td></tr>
         <?php endforeach; ?>
-        </tbody></table></section></form></div>
+        </tbody></table>
+        <?php $base = $log.($issues ? '&issues=1' : '').'&afw_page='; ?>
+        <?php if ($page>1) : ?><a href="<?php echo esc_url($base.($page-1)); ?>">Előző</a><?php endif; ?>
+        <?php if ($more) : ?><a href="<?php echo esc_url($base.($page+1)); ?>">Következő</a><?php endif; ?>
+        </section></form></div>
         <?php
     }
 }

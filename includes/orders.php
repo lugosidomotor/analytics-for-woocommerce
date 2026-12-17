@@ -27,7 +27,7 @@ final class Orders {
 
     private static function clean_cookie(string $name, string $pattern): string {
         $raw = cookie($name);
-        return strlen($raw) <= 180 && preg_match($pattern, $raw) ? $raw : '';
+        return strlen($raw) <= 680 && preg_match($pattern, $raw) ? $raw : '';
     }
 
     public static function capture($order): void {
@@ -41,34 +41,52 @@ final class Orders {
             return;
         }
         $ctx = ['consent'=>$grants,'mode'=>settings()['mode'], 'time'=>time()];
+        foreach (['ads_gross','meta_gross','matching'] as $flag) {
+            $ctx[$flag] = $grants['marketing'] && settings()[$flag];
+        }
         if ($grants['analytics']) {
             preg_match('/^GA\d+\.\d+\.(\d+\.\d+)$/D', cookie('_ga'), $m);
-            $ctx['cid'] = $m[1] ?? (wp_rand(100000, 2147483647).'.'.time());
-            $session = cookie('_ga_' . substr(settings()['ga'], 2));
-            if (preg_match('/^GS[12]\.\d+\.s?(\d{1,12})(?:\$|\.)/', $session, $m)) {
-                $ctx['sid'] = (int) $m[1];
+            $ctx['cid'] = self::clean_cookie('afw_client_id','/^\d{1,20}\.\d{1,20}$/D') ?: ($m[1] ?? (wp_rand(100000, 2147483647).'.'.time()));
+            $session = rawurldecode(cookie('_ga_' . substr(settings()['ga'], 2)));
+            $sid = self::clean_cookie('afw_session_id','/^[1-9]\d{0,11}$/D');
+            if (!$sid && (preg_match('/^GS1\.\d+\.(\d{1,12})(?:\.|$)/D',$session,$m)
+                || (preg_match('/^GS2\.\d+\./',$session) && preg_match('/[.$]s(\d{1,12})(?:\$|$)/D',$session,$m)))) {
+                $sid = $m[1];
+            }
+            if ($sid) {
+                $ctx['sid'] = (int)$sid;
+            }
+            $at = (int) self::clean_cookie('afw_utm_time','/^\d{13}$/D');
+            if ($at && abs(time()-intdiv($at,1000)) <= 1800 && (!$sid || intdiv($at,1000)+60 >= (int)$sid)) {
+                $ctx['fresh_campaign'] = true;
             }
         }
         if ($grants['marketing']) {
             foreach (['_fbp','_fbc'] as $name) {
-                $ctx[substr($name,1)] = self::clean_cookie($name, '/^fb\.\d+\.\d+\.[\w.-]+$/D');
+                $ctx[substr($name,1)] = self::clean_cookie($name, '/^fb\.\d+\.\d+\.[\w.~-]+$/D');
             }
         }
-        foreach (['utm_source','utm_medium','utm_campaign','utm_content','utm_term','gclid','gbraid','wbraid','fbclid'] as $key) {
+        foreach (['utm_source','utm_medium','utm_campaign','utm_content','utm_term','utm_id','utm_source_platform','utm_creative_format','utm_marketing_tactic','dclid','gclid','gbraid','wbraid','fbclid'] as $key) {
             if (str_starts_with($key,'utm_') ? !$grants['analytics'] : !$grants['marketing']) {
                 continue;
             }
-            $first = self::clean_cookie('afw_first_'.$key, '/^[\pL\pN _.:~-]{1,160}$/uD');
-            if ($first !== '') {
+            $pattern = str_starts_with($key,'utm_') ? '#^[\pL\pN _.:~|/()+,-]{1,160}$#uD' : '/^[A-Za-z0-9_.~-]{1,512}$/D';
+            $first = self::clean_cookie('afw_first_'.$key, $pattern);
+            if ($first !== '' && stripos($first,'wc_order_') === false) {
                 $ctx['first'][$key] = $first;
             }
-            $v = self::clean_cookie('afw_'.$key, '/^[\pL\pN _.:~-]{1,160}$/uD');
-            if ($v !== '') {
+            $v = self::clean_cookie('afw_'.$key, $pattern);
+            if ($v !== '' && stripos($v,'wc_order_') === false) {
                 $ctx['campaign'][$key] = $v;
             }
         }
-        if (empty($ctx['fbc']) && isset($ctx['campaign']['fbclid']) && preg_match('/^[A-Za-z0-9_-]+$/D',$ctx['campaign']['fbclid'])) {
-            $ctx['fbc'] = 'fb.1.'.(int)(microtime(true)*1000).'.'.$ctx['campaign']['fbclid'];
+        $click = $ctx['campaign']['fbclid'] ?? '';
+        if ($click && preg_match('/^[A-Za-z0-9_.~-]+$/D',$click)) {
+            $at = (int) self::clean_cookie('afw_fbtime','/^\d{13}$/D');
+            $now = (int)(microtime(true)*1000);
+            if ($at <= $now+60000 && $at >= $now-30*DAY_IN_SECONDS*1000 && !str_ends_with($ctx['fbc'],'.'.$click)) {
+                $ctx['fbc'] = 'fb.1.'.$at.'.'.$click;
+            }
         }
         $order->update_meta_data('_afw_context', $ctx);
         $order->save_meta_data();
@@ -82,7 +100,7 @@ final class Orders {
 
     public static function permits($order, string $channel): bool {
         $ctx = $order->get_meta('_afw_context');
-        return active() && ($ctx['mode'] ?? '') === settings()['mode'] && allowed($channel, $ctx['consent'] ?? [])
+        return active() && ($ctx['time'] ?? 0) >= time()-Queue::RETENTION && ($ctx['mode'] ?? '') === settings()['mode'] && allowed($channel, $ctx['consent'] ?? [])
             && apply_filters('afw_order_allowed', true, $order, $channel) === true;
     }
 
@@ -94,7 +112,7 @@ final class Orders {
         if (!$order instanceof \WC_Order) {
             return;
         }
-        if ($order->has_status(['cancelled','failed'])) {
+        if ($order->has_status('cancelled')) {
             // A cancellation after partial refunds only reverses the remaining amount.
             self::refund($id, 0);
             return;
@@ -104,6 +122,7 @@ final class Orders {
         }
         foreach (['ga','meta'] as $channel) {
             if (self::permits($order,$channel) && server($channel) && destination($channel) && !Queue::exists($id,$channel,'browser')) {
+                Queue::resume($id,$channel);
                 Queue::add($id,$channel,'purchase');
             }
         }
@@ -118,31 +137,67 @@ final class Orders {
             return;
         }
         // Never emit an orphan refund for an order that was not tracked.
-        if (Queue::exists($id, 'ga', 'purchase') && (!Queue::exists($id,'ga','cancel') || !$refund_id)) {
+        if (Queue::exists($id,'ga','purchase') && !in_array(Queue::exists($id,'ga','cancel'),['sent','test','review'],true)) {
             Queue::add($id,'ga',$refund_id ? 'refund' : 'cancel',$refund_id);
         }
     }
 
     public static function reversal(\WC_Order $order, int $refund_id): array {
         if ($refund_id) {
-            $refund = wc_get_order($refund_id);
-            if (!$refund instanceof \WC_Order_Refund || (int) $refund->get_parent_id() !== $order->get_id()) {
-                return [];
-            }
-            return Events::order($order,$refund);
+            return Events::reversal($order,$refund_id);
         }
-        $amount = Events::order($order);
-        unset($amount['items'],$amount['coupon']);
+        // Only subtract credits actually delivered. Pending credits finish first.
+        $left = Events::order($order);
+        unset($left['items'],$left['coupon']);
         foreach ($order->get_refunds() as $refund) {
-            if (!Queue::exists($order->get_id(),'ga','refund',$refund->get_id())) {
+            if (!in_array(Queue::exists($order->get_id(),'ga','refund',$refund->get_id()),['sent','test'],true)) {
                 continue;
             }
-            $partial = Events::order($order, $refund);
-            foreach (['tax','shipping','value'] as $key) {
-                $amount[$key] = max(0, round($amount[$key]-$partial[$key],wc_get_price_decimals()));
+            $part = Events::reversal($order,$refund->get_id());
+            foreach (['value','shipping','tax','fee_value'] as $key) {
+                if (isset($left[$key])) {
+                    $balance = round($left[$key]-($part[$key] ?? 0),wc_get_price_decimals());
+                    $left[$key] = $key === 'fee_value' ? $balance : max(0,$balance);
+                }
             }
         }
-        return $amount;
+        return $left;
+    }
+
+    // Only called for orders with matching enabled at checkout and at dispatch.
+    public static function matching(\WC_Order $order): array {
+        $country = strtoupper(trim($order->get_billing_country()));
+        $values = [
+            'fn'=>$order->get_billing_first_name(),'ln'=>$order->get_billing_last_name(),
+            'ct'=>$order->get_billing_city(),'zp'=>$order->get_billing_postcode(),'country'=>$country,
+        ];
+        $phone = trim($order->get_billing_phone());
+        $digits = preg_replace('/\D/','',$phone);
+        if ($digits && str_starts_with($phone,'00')) {
+            $digits = substr($digits,2);
+        } elseif ($digits && !str_starts_with($phone,'+')) {
+            $prefix = ltrim((string) WC()->countries->get_country_calling_code($country),'+');
+            if (!$prefix) {
+                $digits = '';
+            } elseif (!str_starts_with($digits,$prefix)) {
+                $national = $country === 'HU' ? preg_replace('/^06/','',$digits) : $digits;
+                $digits = $prefix.($country === 'IT' ? $national : ltrim($national,'0'));
+            }
+        }
+        if (preg_match('/^[1-9]\d{6,14}$/D',$digits)) {
+            $values['ph'] = $digits;
+        }
+        $hashes = [];
+        foreach ($values as $key=>$value) {
+            $clean = preg_replace('/[^\p{L}\p{N}]/u','',wc_strtolower($value));
+            if ($clean !== '') {
+                $hashes[$key] = [hash('sha256',$clean)];
+            }
+        }
+        if ($order->get_customer_id()) {
+            $hashes['external_id'] = [hash('sha256',home_url('/').':customer:'.$order->get_customer_id())];
+        }
+        return $hashes;
     }
 
     public static function email_hash($order, bool $google = false): string {

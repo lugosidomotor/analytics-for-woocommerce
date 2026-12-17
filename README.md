@@ -1,13 +1,24 @@
+> [!WARNING]
+> **Saját WooCommerce-webáruházamhoz készült.** Más boltban élesítés előtt próbáld ki a saját sablonoddal, fizetési módjaiddal, sütikezelőddel és termékfeedjeiddel. Egyedi integrációhoz a [lugosidomotor.hu](https://lugosidomotor.hu) oldalon érsz el.
+>
+> **Built for my own store.** Test your checkout, consent manager and feeds before going live. For a tailored integration visit [lugosidomotor.hu](https://lugosidomotor.hu).
+
 # Analytics for WooCommerce
 
 Önálló WordPress-bővítmény GA4, Google Ads és Meta méréshez. Magyar adminfelület, CookieYes-integráció, WooCommerce HPOS és hagyományos rendeléstárolás. **Az első indítás tesztmódban történik.** A csomag sem üzletspecifikus azonosítót, sem hozzáférési kulcsot nem tartalmaz.
 
+## Mit változtat az átállás?
+
+A bővítmény a vásárlásnál a kiválasztott változat azonosítóját és a kedvezményekkel csökkentett nettó termékértéket használja. Az ismételt státuszváltás és a köszönőoldal frissítése ellen adatbázisos védelem működik. Külön előfizetés nélkül elérhető a GA4 szerveres vásárlás és visszatérítés, a Meta CAPI vásárlás és a helyi XML-ek ellenőrzése.
+
+**Az érték alapja megváltozhat.** Ha korábban 27% áfával, szállítás nélkül 127 000 Ft-ot mértél, ugyanarra a kosárra most 100 000 Ft jut. Azonos költés mellett a jelentett ROAS így 21,26%-kal kisebb. A 0,7874-es szorzó csak ennél az összehasonlításnál érvényes. Vegyes adókulcsok, szállítás, díjak vagy eltérő engedélyek esetén a saját rendeléseidből számolj. Jelöld meg a váltás napját, és egyeztetés után dönts a cél-ROAS-ról. A közvetlen Ads és a Meta külön kapcsolóval továbbra is használhatja a teljes bruttó végösszeget. A választás a rendeléskor rögzül.
+
 ## Beállítás és átállás
 
-1. Telepítsd az [1.0.0 kiadáshoz](https://github.com/lugosidomotor/analytics-for-woocommerce/releases/tag/v1.0.0) csatolt ZIP-et a WordPress Bővítmények → Új bővítmény hozzáadása → Bővítmény feltöltése menüben. WooCommerce 8.5+, WordPress 6.5+, PHP 8.1+ szükséges.
+1. Telepítsd az [1.0.1 kiadáshoz](https://github.com/lugosidomotor/analytics-for-woocommerce/releases/tag/v1.0.1) csatolt ZIP-et a WordPress Bővítmények → Új bővítmény hozzáadása → Bővítmény feltöltése menüben. WooCommerce 8.5+, WordPress 6.5+, PHP 8.1+ szükséges.
 2. A **WooCommerce → Google és Meta** oldalon add meg a meglévő GA4 mérési azonosítót és a Meta Pixel numerikus azonosítóját. Opcionálisan add meg a Google Ads AW-azonosítót és a vásárlási konverzió címkéjét. Ha Adsben már a GA4-import az elsődleges vásárlási cél, a közvetlen címkét hagyd üresen vagy csak másodlagos célként használd.
-3. A beállításokat először a webshop tesztpéldányán próbáld ki. Amíg a PixelYourSite aktív, az új bővítmény saját mérése és a várakozó küldések szünetelnek. Az önálló teszthez kapcsold ki ott a PixelYourSite-ot és az esetleges korábbi kiegészítőjét. Ellenőrizd a sablonban, GTM-ben és más bővítményekben található címkéket is. A Barion külön integráció.
-4. Állítsd be a CookieYes kategóriáit. Hozzájárulás nélkül nincs külső címkebetöltés. A nyilvános lapok gyorsítótárazhatók. A kosár, pénztár, köszönőoldal és a wc-ajax kérések maradjanak a megosztott gyorsítótáron kívül. A címkék átállításakor ürítsd a WordPress és CDN gyorsítótárát.
+3. A beállításokat először a webshop tesztpéldányán próbáld ki. PixelYourSite mellett a tesztmód működik, az éles AFW-küldés szünetel. A PixelYourSite saját küldése ilyenkor tovább működhet. Az önálló hálózati próbához kapcsold ki a többi mérőt a tesztpéldányon. Ellenőrizd a sablonban, GTM-ben és más bővítményekben található címkéket is. A Barion külön integráció.
+4. Állítsd be a CookieYes kategóriáit. Hozzájárulás nélkül nincs külső címkebetöltés. A nyilvános lapok gyorsítótárazhatók. A kosár, pénztár, köszönőoldal és a wc-ajax kérések maradjanak a megosztott gyorsítótáron kívül. Mentéskor a bővítmény meghívja a WP Rocket gyorsítótár-ürítését, ha elérhető. A konfigurációt és a store.js fájlt kizárja a WP Rocket JS-késleltetéséből. Verzióváltáskor ürítsd a lap- és CDN-gyorsítótárat, és ellenőrizd a betöltést interakció nélkül.
 5. Ellenőrizd az alábbi próbákat. Valós külső beküldést elkülönített GA4-tulajdonnal és tesztpixellel tudsz próbálni az Éles üzemmódban. A tesztmódban felvett rendeléseket élesre váltáskor nem küldi újra a rendszer.
 6. Az éles átálláskor egyszerre egy integráció kezelje a vásárlási eseményt. Visszaállításkor először kapcsold ki ezt a bővítményt, utána engedélyezd a régi mérést és ürítsd a gyorsítótárat. A kikapcsolás megőrzi a korábbi küldési naplót.
 
@@ -30,13 +41,13 @@ A beállítási oldal csak a kulcs jelenlétét jelzi. A GA4 API-kulcs a Google 
 
 ### Mérés és egyeztetés
 
-- A termékazonosító a megvett WooCommerce-változat ID-ja, egyszerű terméknél a termék ID-ja. A változat kiválasztása előtt a csoportazonosító látható. A rendelésnél a kedvezménnyel csökkentett nettó tételösszeget használjuk. Az adó és a szállítás külön mező. A Meta és az Ads értéke is ezt a nettó termékértéket követi. Átálláskor ezt jelöld a korábbi bruttó jelentésekben.
-- A rendelés feldolgozás alatt vagy teljesítve állapotban számít vásárlásnak. Az on-hold külön kapcsolható. Utánvétnél a feldolgozás alatt állapot még nem igazol pénzbeérkezést. Ha csak később válik jogosulttá a rendelés, a böngészős konverzióhoz újbóli oldalmegnyitás kell. A szerveres GA4 és CAPI a státuszváltáskor böngésző nélkül is sorba áll.
-- A GA4 refund eseményt részleges és teljes WooCommerce-visszatérítés, valamint a megmaradt értékre lemondás vagy sikertelen státusz is kiválthatja. Az összeg szerinti, tétel nélküli visszatérítésnél csak a WooCommerce-ben külön rögzített adó és szállítás vonható le. A Meta hirdetési értéket külön ellenőrizd.
-- Az eseménynapló egyedi adatbáziskulccsal védi az ismétlődő rendelési és visszatérítési eseményeket. A munka percenként fut. Átmeneti hibánál növekvő várakozással legfeljebb 7 automatikus kísérlet történik. Ha a fogadó rendszertől nem érkezik válasz, a tényleges beérkezés bizonytalan lehet. Kézi újraküldés előtt egyeztesd a tranzakciót.
+- A termékazonosító a megvett WooCommerce-változat ID-ja, egyszerű terméknél a termék ID-ja. A változat kiválasztása előtt a csoportazonosító látható. A rendelésnél a kedvezménnyel csökkentett nettó tételösszeget használjuk. Az adó és a szállítás külön mező. A GA4 értéke a termékek összege, a pozitív és negatív díjak összege külön `fee_value` mező. A változatos szülőtermék nem kerül a közvetlen Ads terméklistájába. A Meta csoportazonosítót kap a változat kiválasztása előtt.
+- A rendelés feldolgozás alatt vagy teljesítve állapotban számít vásárlásnak. Az on-hold külön kapcsolható. Utánvétnél a feldolgozás alatt állapot még nem igazol pénzbeérkezést. A nyitott köszönőoldal függő fizetésnél 3, 6, 12 és 24 másodperces várakozásokkal újra ellenőriz. Ha a vevő korábban bezárja, vagy a fizetés később teljesül, a közvetlen Ads-vásárláshoz újra meg kell nyitni az oldalt. A szerveres GA4 és CAPI a státuszváltáskor böngésző nélkül is sorba áll.
+- A szerveres GA4 a WooCommerce-visszatérítéseket az eredeti mérési célhoz köti. Tétel nélküli összegnél a fennmaradó nettó értéket, áfát, szállítást és díjakat arányosan osztja fel. Ez becslés. Pontos termék- vagy szállítási korrekcióhoz válassz tételt. Lemondáskor egy óra várakozás után csak a még nem jóváírt rész megy ki. A sikertelen fizetés önmagában nem visszatérítés. Ha egy már visszavont rendelés újra teljesül, a naplóban a `reopened_after_cancel` kézi egyeztetést kér. Adsben és Metán külön kezeld a korrekciót.
+- Az `afw_drain` egyszeri művelet a következő esedékes küldéshez igazodik. Üres sor mellett nincs percenkénti futás. Az admin jelzi a 10 percnél régebben esedékes küldéseket. Átmeneti hibánál növekvő várakozással legfeljebb 7 automatikus kísérlet történik. A GA4-nél 71, a Metánál 167 óra az automatikus küldési ablak. Kézi újraküldés előtt egyeztesd a tranzakciót. Ha megváltozott a mérési azonosító, állítsd vissza az eredetit. A szerveres GA4-hez nincs automatikus böngészős tartalék.
 - A `rendered` állapot a böngészőnek átadott adatot, a `sent` sikeres API-választ jelent. A GA4 Measurement Protocol 2xx válasza hibás eseménynél is előfordulhat. Az eredményt a célfiókokban is ellenőrizni kell. A köszönőoldal frissítése nem pótolja a böngészőben letiltott kéréseket.
 - Az admin 30 napos CSV-je a bővítmény által felvett, legalább egy kategóriára engedélyezett rendelésekhez tartalmaz egyeztetési adatokat. A visszatérítés oszlopa a WooCommerce teljes visszatérített összege. A választható bruttó árrésmező a nettó termékérték mínusz a rögzített beszerzési költség, visszatérítés előtt. Ha a költség hiányzik vagy nulla, az érték kimarad. Egyedi beszerzési költség a `afw_line_cost` szűrővel adható meg teljes tételre. A GA4 szerveres vásárlásban `gross_profit` egyéni paraméterként érkezik. A POAS számításához kampányköltség is kell.
-- A Feedek ellenőrzése az utolsó 100 mért rendelésből ellenőrzi a termékazonosítókat a helyi `uploads/xml-feeds/google.xml` és `facebook.xml` állományokban. PHP XMLReader szükséges. A Merchant Center aktív adatforrását külön kell ellenőrizni.
+- Az adminban kézzel indítható ellenőrzés az utolsó 100 mért rendelés vagy a teljes megvásárolható katalógus egyszerű termékeit és változatait veti össze a helyi `uploads/xml-feeds/google.xml` és `facebook.xml` fájlokkal. A Facebook-ellenőrzés a készletről elérhető tételekre szűr. Mindkét listán ellenőrzi a változatok `g:item_group_id` mezőjét. PHP XMLReader szükséges. Az `afw_feed_files` szűrő a `google` és `facebook` kulcsú helyi XML-útvonalakat módosíthatja. Az aktív kereskedői adatforrást és annak feldolgozását külön ellenőrizd.
 
 ## Hozzájárulás és adatkezelés
 
@@ -47,6 +58,12 @@ Más hozzájárulás-kezelőnél a szerveres `afw_consent` szűrőben és a bön
 A szerveres esemény a checkoutkor rögzített engedélyből indul ki. Ha van központi visszavonási nyilvántartás, kösd be az `afw_order_allowed` szűrőt, amely a logikai döntés, a rendelés és a csatorna paramétereit kapja. Későbbi böngészős visszavonás önmagában nem törli a régi rendelés engedélyét.
 
 A bővítmény az engedélyezett első és legutóbbi kampányparamétereket, kattintási azonosítókat legfeljebb 30 napos első féltől származó sütikbe menti. A rendelés `_afw_context` mezőjében megmarad a hozzájárulás, a hozzá tartozó attribúció és a mérési azonosítók. CAPI esetén a megfelelő engedéllyel az e-mail SHA-256 lenyomata, a rendelés IP-címe és böngészőazonosítója is átadásra kerülhet. A bővítmény a WooCommerce rendelésanonimizálásakor törli a kontextust és a kapcsolódó naplót. A mérés bevezetése előtt ellenőrizd a tájékoztatót, a megőrzési időket és az engedélykategóriákat.
+
+A Google részére megadott oldalcímbe a támogatott UTM-mezők analitikai, a kattintási azonosítók marketingengedéllyel kerülhetnek be. A köszönőoldalon a teljes lekérdezés kimarad. Kampánynevekbe ne írj személyes adatot. A friss UTM-eket a szerver is átadhatja a [campaign_details](https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?client_type=gtag) eseménnyel. A GA-azonosítók és a friss kampány jelölése legfeljebb 30 percig élő külön sütiket kapnak.
+
+A Meta szerveroldalon csak vásárlást kap. A külön engedélyezhető bővített egyeztetés SHA-256 lenyomatként továbbíthat telefonszámot, nevet, települést, irányítószámot, országot és regisztrált vásárlói azonosítót. A lenyomat is személyes adat lehet. Bekapcsolás előtt ellenőrizd az adatkezelési feltételeket. Az `afw_meta_api_version` szűrő az alapértelmezett `v26.0` verziót írja felül.
+
+A lezárt mérési napló és kapcsolódó régi kontextusa 180 nap elteltével, napi kötegelt takarítással törlődik. A korábbi rendeléseket a rendszer ezután nem méri újra és automatikus korrekciót sem küld róluk. Napló nélküli rendeléseknél a WooCommerce anonimizálása törli a kontextust. Az eltávolítás alapból megőrzi az adatokat. Az adminban előre választható végleges törlés a bővítmény eltávolításakor.
 
 ## Próbarendelés
 
@@ -61,6 +78,9 @@ window.addEventListener('afw:preview', e => console.log(e.detail))
 3. Egy változatos és egy egyszerű termékkel adj le tesztrendelést. A köszönőoldal újratöltésekor ne jöjjön létre második vásárlás. Egy új rendelés kapjon új azonosítót.
 4. A szerveres kapcsolók mellett külön ellenőrizd a köszönőoldal nélkül feldolgozott rendelést, majd a részleges és teljes visszatérítést.
 5. Az elkülönített mérési célokon használd a Google Tag Assistant, a GA4 és a Meta Test Events felületeket. Ellenőrizd a hirdetési célok elsődlegességét.
+
+6. Elkülönített éles mérési célon ellenőrizd az UTM-es belépést és valódi hirdetési kattintásnál a `_gcl_aw` sütit a megfelelő engedélyekkel. Nézd meg a GA4 DebugView-ban az oldalcímet, a kampányforrást a feldolgozott riportban és a köszönőoldal URL-jéből a kulcs hiányát a Google-kérésben. A Google [validációs végpontja](https://developers.google.com/analytics/devguides/collection/protocol/ga4/validating-events) csak a minta formátumát ellenőrzi.
+7. Mérd meg az átirányításos fizetés visszaérkezése és a rendelés jóváhagyása közötti időt. A terhelés változását azonos forgalmú időszakokra, a Cloudflare és az eredeti szerver naplói alapján hasonlítsd össze. Vedd figyelembe az új `wc-ajax=afw_events` kéréseket is.
 
 ## Fejlesztés
 
@@ -77,7 +97,7 @@ tests/stack.sh down
 scripts/build.sh
 ```
 
-A ZIP a dist mappába kerül. A GitHub Actions minden pushnál PHP-szintaxist és JS-teszteket ellenőriz, majd telepítőcsomagot készít.
+A ZIP a dist mappába kerül. A GitHub Actions PHP 8.1–8.4 szintaxist, JS-teszteket és Dockerben HPOS és hagyományos WooCommerce-integrációt ellenőriz. A csomagolás egyezteti a verziókat. Egyező verziócímke esetén a sikeres ellenőrzések után GitHub-kiadást készít a ZIP-pel.
 
 [GA4 e-kereskedelmi események](https://developers.google.com/analytics/devguides/collection/ga4/ecommerce) · [Measurement Protocol](https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference) · [Meta deduplikáció](https://developers.facebook.com/docs/marketing-api/conversions-api/deduplicate-pixel-and-server-events/) · [Google Consent Mode](https://developers.google.com/tag-platform/security/guides/consent) · [Google Ads Enhanced Conversions](https://support.google.com/google-ads/answer/13258081)
 

@@ -7,6 +7,7 @@ function settings(): array {
     return (array) get_option('afw_settings', []) + [
         'mode'=>'test', 'ga'=>'', 'pixel'=>'', 'ads'=>'', 'label'=>'',
         'mp'=>false, 'capi'=>false, 'enhanced'=>false, 'hold'=>false, 'profit'=>false,
+        'ads_gross'=>false, 'meta_gross'=>false, 'matching'=>false, 'purge'=>false,
     ];
 }
 
@@ -15,7 +16,8 @@ function conflict(): bool {
 }
 
 function active(): bool {
-    return !conflict() && in_array(settings()['mode'], ['test','live'], true);
+    $mode = settings()['mode'];
+    return $mode === 'test' || ($mode === 'live' && !conflict());
 }
 
 function secret(string $channel): string {
@@ -25,7 +27,7 @@ function secret(string $channel): string {
 
 function server(string $channel): bool {
     $s = settings();
-    return !empty($s[$channel === 'ga' ? 'mp' : 'capi']) && ($s['mode'] === 'test' || secret($channel) !== '');
+    return !empty($s[$channel === 'ga' ? 'mp' : 'capi']);
 }
 
 function destination(string $channel): string {
@@ -85,9 +87,14 @@ function install(): void {
         result varchar(64) NOT NULL DEFAULT '',
         PRIMARY KEY  (id),
         UNIQUE KEY once_only (order_id,channel,kind,source_id,mode),
-        KEY pending (state,due)
+        KEY pending (state,due),
+        KEY history (mode,state,id),
+        KEY retention (created)
     ) " . $wpdb->get_charset_collate() . ';');
     update_option('afw_schema', VERSION, false);
+    if (class_exists('WooCommerce')) {
+        Queue::migrate();
+    }
 }
 
 function deactivate(): void {
@@ -95,4 +102,5 @@ function deactivate(): void {
         as_unschedule_all_actions('afw_drain', [], 'afw');
     }
     wp_clear_scheduled_hook('afw_drain');
+    wp_clear_scheduled_hook('afw_cleanup');
 }

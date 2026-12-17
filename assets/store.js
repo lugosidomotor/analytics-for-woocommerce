@@ -24,6 +24,25 @@
     document.head.appendChild(script);
   };
   const page = location.origin + location.pathname;
+  const utm = ['utm_id','utm_source','utm_campaign','utm_medium','utm_term','utm_content',
+    'utm_source_platform','utm_creative_format','utm_marketing_tactic'];
+  const clicks = ['gclid','gbraid','wbraid','dclid','fbclid'];
+  const landingTime = Date.now();
+  function campaignParams() {
+    const safe = new URLSearchParams();
+    if (c.page === 'receipt') return safe;
+    const params = new URLSearchParams(location.search);
+    for (const key of [...utm,...clicks]) {
+      const analytic = utm.includes(key);
+      if (!(analytic ? live.analytics : live.marketing)) continue;
+      const val = params.get(key);
+      const valid = analytic ? /^[\p{L}\p{N} _.:~|/()+,-]{1,160}$/u : /^[a-zA-Z0-9_.~-]{1,512}$/;
+      if (val && valid.test(val) && !/wc_order_/i.test(val)) {
+        safe.set(key,val);
+      }
+    }
+    return safe;
+  }
   const preview = (channel, name, data) => {
     if (test) window.dispatchEvent(new CustomEvent('afw:preview',{detail:{channel,name,data}}));
   };
@@ -43,14 +62,24 @@
         window.dataLayer = window.dataLayer || [];
         tag('consent','default',flags({}));
         tag('js',new Date());
-        tag('set',{page_location:page, page_referrer:document.referrer.split(/[?#]/)[0]});
         load('https://www.googletagmanager.com/gtag/js?id='+encodeURIComponent(targets()[0]));
         googleLoaded = true;
       }
       if (googleLoaded) {
+        const query = campaignParams().toString();
+        tag('set',{page_location:page+(query?'?'+query:''),page_referrer:document.referrer.split(/[?#]/)[0]});
         tag('consent','update',flags(live));
-        if (live.analytics && !old.analytics && c.ga) tag('config',c.ga,{send_page_view:false});
-        if (live.marketing && !old.marketing && c.ads) tag('config',c.ads,{send_page_view:false});
+        if (live.analytics && !old.analytics && c.ga) {
+          tag('config',c.ga,{send_page_view:false});
+          for (const field of ['client_id','session_id']) {
+            tag('get',c.ga,field,value=>{
+              if (!live.analytics || !value) return;
+              const valid = field === 'client_id' ? /^\d{1,20}\.\d{1,20}$/ : /^\d{1,12}$/;
+              if (valid.test(value)) write('afw_'+field,String(value),1800);
+            });
+          }
+        }
+        if (live.marketing && !old.marketing && c.ads) tag('config',c.ads,{send_page_view:false,...(c.enhanced ? {allow_enhanced_conversions:true} : {})});
       }
     }
     if (!test && c.pixel && live.marketing && !metaLoaded) {
@@ -70,7 +99,7 @@
   }
   const names = {page_view:'PageView',view_item:'ViewContent',add_to_cart:'AddToCart',
     begin_checkout:'InitiateCheckout',add_payment_info:'AddPaymentInfo',purchase:'Purchase'};
-  function emit(name, data = {}, scope = live, unique = '', eventId = '') {
+  function emit(name, data = {}, scope = live, unique = '', eventId = '', adsItems = data.items, metaValue = data.value) {
     const use = (channel) => {
       if (!unique) return true;
       const key = channel+':'+name+':'+unique;
@@ -84,11 +113,15 @@
     }
     if (!live.marketing || !scope.marketing) return;
     const items = data.items || [];
-    if (!data.group && c.ads && name !== 'purchase' && ['view_item','view_item_list','add_to_cart'].includes(name) && items.length && use('ads')) {
-      const fields = {send_to:c.ads,items:items.map(i=>({id:i.item_id,google_business_vertical:'retail'}))};
+    if (!data.group && c.ads && name !== 'purchase' && ['view_item','view_item_list','add_to_cart'].includes(name) && adsItems?.length && use('ads')) {
+      const fields = {send_to:c.ads,items:adsItems.map(i=>({id:i.item_id,google_business_vertical:'retail'}))};
       if (data.value != null) Object.assign(fields,{value:data.value,currency:data.currency});
       preview('ads',name,fields);
       tag('event',name,fields);
+    }
+    if (c.ads && name === 'page_view' && use('ads')) {
+      preview('ads',name,{send_to:c.ads});
+      tag('event',name,{send_to:c.ads});
     }
     if (!c.pixel || !names[name] || !use('meta')) return;
     const meta = {};
@@ -97,16 +130,16 @@
       meta.content_ids = items.map(i=>i.item_id);
       meta.contents = items.map(i=>({id:i.item_id,quantity:i.quantity,item_price:i.price}));
     }
-    if (data.value != null) Object.assign(meta,{value:data.value,currency:data.currency});
+    if (data.value != null) Object.assign(meta,{value:metaValue,currency:data.currency});
     if (data.transaction_id) meta.order_id = data.transaction_id;
     preview('meta',names[name],meta);
     if (!test) window.fbq('trackSingle',c.pixel,names[name],meta,eventId ? {eventID:eventId} : {});
   }
   function purchase(p) {
     if (!p?.data) return;
-    emit('purchase',p.data,{analytics:!!p.ga,marketing:!!p.meta},'order',p.eventId);
+    emit('purchase',p.data,{analytics:!!p.ga,marketing:!!p.meta},'order',p.eventId,undefined,p.metaValue);
     if (live.marketing && c.ads && p.ads && c.label) {
-      const data = {send_to:c.ads+'/'+c.label,value:p.data.value,currency:p.data.currency,transaction_id:p.data.transaction_id};
+      const data = {send_to:c.ads+'/'+c.label,value:p.adsValue ?? p.data.value,currency:p.data.currency,transaction_id:p.data.transaction_id};
       if (p.email) tag('set','user_data',{sha256_email_address:p.email});
       preview('ads','conversion',data);
       tag('event','conversion',data);
@@ -117,7 +150,8 @@
     const url = new URL(c.endpoint,location.href);
     if (url.origin !== location.origin) return {};
     const response = await fetch(url,{method:'POST',credentials:'same-origin',cache:'no-store',
-      headers:{'X-AFW-Request':'1'},body:new URLSearchParams(body)});
+      headers:{'X-AFW-Request':'1'},body:new URLSearchParams({...body,mode:c.mode})});
+    if (response.status >= 500 || response.status === 429) throw new Error('Temporary error');
     if (!response.ok) return {};
     return response.json();
   }
@@ -140,29 +174,64 @@
     if (product) emit('view_item',{...single(product),group:!!c.variable && product === c.product},live,product.item_id);
   }
   function listItems() {
+    if (!live.analytics && !live.marketing) return;
     const nodes = [...document.querySelectorAll('[data-afw-item]')];
-    const items = nodes.map((node,index)=>({...JSON.parse(node.dataset.afwItem),index,item_list_name:c.list}));
+    const items = nodes.map((node,index)=>({...JSON.parse(node.dataset.afwItem),index,item_list_name:c.list}))
+      .filter(item=>!sent.has('list:'+Number(live.analytics)+Number(live.marketing)+':'+item.item_id));
     for (let i=0; i<items.length; i+=100) {
       const batch = items.slice(i,i+100);
-      emit('view_item_list',{items:batch,item_list_name:c.list},live,batch.map(v=>v.item_id).join(','));
+      for (const item of batch) sent.add('list:'+Number(live.analytics)+Number(live.marketing)+':'+item.item_id);
+      const offers = batch.filter(item=>!nodes[item.index].dataset.afwGroup);
+      emit('view_item_list',{items:batch,item_list_name:c.list},live,batch.map(v=>v.item_id).join(','),'',offers);
     }
   }
+  if (window.MutationObserver && document.body) {
+    const observer = new window.MutationObserver(changes=>{
+      if (changes.some(change=>[...change.addedNodes].some(node=>
+        node.dataset?.afwItem || node.querySelector?.('[data-afw-item]')))) listItems();
+    });
+    observer.observe(document.body,{childList:true,subtree:true});
+  }
   document.addEventListener('click',e=>{
-    const node = e.target.closest?.('li.product,.product-small')?.querySelector('[data-afw-item]');
+    const card = e.target.closest?.('li.product,.product-small,.wc-block-product,.wc-block-grid__product,.wp-block-post.product,.elementor-widget-wc-archive-products .product,.e-loop-item');
+    const node = card?.dataset?.afwItem ? card : card?.querySelector('[data-afw-item]');
     if (node && e.target.closest('a') && !e.target.closest('.add_to_cart_button')) {
       emit('select_item',{items:[JSON.parse(node.dataset.afwItem)],item_list_name:c.list});
     }
   },true);
-  function checkoutStep(input) {
+  let refreshing = null, refreshId = 0;
+  function refreshCart() {
+    if (c.page !== 'checkout' || (!live.analytics && !live.marketing)) return;
+    const id = ++refreshId;
+    refreshing = request({cart:'1'}).then(result=>{
+      if (id === refreshId && result.cart) c.cart = result.cart;
+    }).catch(()=>{}).finally(()=>{ if (id === refreshId) refreshing = null; });
+    return refreshing;
+  }
+  if (c.page === 'checkout' && window.wp?.data?.subscribe) {
+    let last;
+    window.wp.data.subscribe(()=>{
+      const cart = window.wp.data.select('wc/store/cart')?.getCartData?.();
+      if (!cart?.totals) return;
+      const key = JSON.stringify([cart.totals.total_items,cart.totals.total_discount,cart.coupons]);
+      if (last !== undefined && last !== key) refreshCart();
+      last = key;
+    });
+  }
+  async function checkoutStep(input) {
     if (c.page !== 'checkout' || !input || !input.checked) return;
     const name = input.name || '';
     if (typeof input.value !== 'string') return;
     const method = input.value.substring(0,80);
     if (!/^[\w.:-]+$/.test(method)) return;
+    if (!name.startsWith('shipping_method') && !name.startsWith('radio-control-') && name !== 'payment_method' && !name.includes('payment-method')) return;
+    while (refreshing) await refreshing;
+    if (!input.checked || !c.cart?.items.length) return;
+    const unique = method+':'+JSON.stringify(c.cart);
     if (name.startsWith('shipping_method') || name.startsWith('radio-control-') && name.includes('package')) {
-      emit('add_shipping_info',{...c.cart,shipping_tier:method},live,method);
+      emit('add_shipping_info',{...c.cart,shipping_tier:method},live,unique);
     } else if (name === 'payment_method' || name.includes('payment-method')) {
-      emit('add_payment_info',{...c.cart,payment_type:method},live,method);
+      emit('add_payment_info',{...c.cart,payment_type:method},live,unique);
     }
   }
   document.addEventListener('change',e=>checkoutStep(e.target),true);
@@ -177,6 +246,7 @@
   },true);
   if (window.jQuery) {
     jQuery(document.body).on('added_to_cart removed_from_cart updated_wc_div',cartEvents)
+      .on('updated_checkout updated_cart_totals applied_coupon_in_checkout removed_coupon_in_checkout applied_coupon removed_coupon',refreshCart)
       .on('found_variation',(_e,v)=>{
         if (c.product && v.afw_item) { product = v.afw_item; showProduct(); }
       }).on('reset_data',()=>{ product = c.product; });
@@ -184,24 +254,52 @@
   for (const event of ['wc-blocks_added_to_cart','wc-blocks_removed_from_cart']) {
     document.addEventListener(event,cartEvents);
   }
+  function write(name,value,seconds) {
+    if (!seconds && !read(name)) return;
+    document.cookie = name+'='+encodeURIComponent(value)+'; Path=/; SameSite=Lax; Max-Age='+seconds+
+      (location.protocol==='https:'?'; Secure':'');
+  }
   function campaigns() {
     if (test) return;
-    const params = new URLSearchParams(location.search);
-    for (const key of ['utm_source','utm_campaign','utm_medium','utm_term','utm_content','gclid','gbraid','wbraid','fbclid']) {
-      const ok = key.startsWith('utm_') ? live.analytics : live.marketing;
-      const val = params.get(key);
-      if (ok && (!val || !/^[\p{L}\p{N} _.:~-]{1,160}$/u.test(val))) continue;
-      if (!ok && !read('afw_'+key) && !read('afw_first_'+key)) continue;
-      const ttl = '; Path=/; SameSite=Lax; Max-Age='+(ok?2592000:0)+(location.protocol==='https:'?'; Secure':'');
-      const value = ok ? encodeURIComponent(val) : '';
-      document.cookie = 'afw_'+key+'='+value+ttl;
-      if (!ok || !read('afw_first_'+key)) document.cookie = 'afw_first_'+key+'='+value+ttl;
+    const params = campaignParams();
+    for (const keys of [utm,clicks]) {
+      const allowed = keys === utm ? live.analytics : live.marketing;
+      const fresh = keys.some(k=>params.has(k));
+      if (allowed && !fresh && !params.toString()) continue;
+      const first = !keys.some(k=>read('afw_first_'+k));
+      for (const key of keys) {
+        const val = params.get(key) || '';
+        if (key === 'fbclid' && (!val || read('afw_fbclid') !== val || !read('afw_fbtime'))) {
+          write('afw_fbtime',val ? String(landingTime) : '',val ? 2592000 : 0);
+        }
+        write('afw_'+key,val,val ? 2592000 : 0);
+        if (!allowed || first) write('afw_first_'+key,val,val ? 2592000 : 0);
+      }
+      if (keys === utm) write('afw_utm_time',fresh ? String(landingTime) : '',fresh ? 1800 : 0);
+    }
+    if (!live.analytics) {
+      write('afw_client_id','',0);
+      write('afw_session_id','',0);
+    }
+  }
+  let receiptVersion = 0;
+  async function pollReceipt(key,version,attempt=0) {
+    if (version !== receiptVersion) return;
+    const delays = [3000,6000,12000,24000];
+    try {
+      const {purchase:p} = await request({key});
+      if (!p?.pending) { purchase(p); return; }
+    } catch { /* Retry temporary connectivity errors within the same budget. */ }
+    if (version === receiptVersion && attempt < delays.length) {
+      setTimeout(()=>pollReceipt(key,version,attempt+1),delays[attempt]);
     }
   }
   function update(grants) {
     const old = {...live};
     live.analytics = grants?.analytics === true;
     live.marketing = grants?.marketing === true;
+    const changed = live.analytics !== old.analytics || live.marketing !== old.marketing;
+    if (changed) receiptVersion++;
     configure(old);
     campaigns();
     if ((!live.analytics || !c.ga) && (!live.marketing || (!c.pixel && !c.ads))) return;
@@ -210,9 +308,9 @@
     showProduct();
     if (c.cart?.items.length) emit(c.page === 'cart'?'view_cart':'begin_checkout',c.cart,live,'cart');
     if (read('afw_cart_changed')) cartEvents();
-    if (c.page === 'receipt' && (live.analytics !== old.analytics || live.marketing !== old.marketing)) {
+    if (c.page === 'receipt' && changed) {
       const key = new URLSearchParams(location.search).get('key');
-      if (key) request({key}).then(r=>purchase(r.purchase)).catch(()=>{});
+      if (key) pollReceipt(key,receiptVersion);
     }
   }
   document.addEventListener('cookieyes_consent_update',()=>setTimeout(()=>update(cookieYes()),0));

@@ -3,16 +3,61 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
-  verify:
+  syntax:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ['8.1', '8.2', '8.3', '8.4']
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          tools: none
       - run: find . -name '*.php' -print0 | xargs -0 -n1 php -l
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - run: node --test tests/store.test.cjs
       - run: bash scripts/build.sh
+      - name: WordPress and WooCommerce integration
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://downloads.wordpress.org/plugin/woocommerce.11.3.2.zip -o "$RUNNER_TEMP/wc.zip"
+          unzip -q "$RUNNER_TEMP/wc.zip" -d "$RUNNER_TEMP"
+          export WC_PATH="$RUNNER_TEMP/woocommerce"
+          chmod -R a+rX "$WC_PATH"
+          docker pull wordpress:cli-php8.3
+          trap 'tests/stack.sh down' EXIT
+          tests/stack.sh up
+          tests/stack.sh wp plugin activate analytics-for-woocommerce
+          for storage in enable disable; do
+            tests/stack.sh wp wc hpos sync
+            tests/stack.sh wp wc hpos "$storage"
+            tests/stack.sh wp eval-file wp-content/plugins/analytics-for-woocommerce/tests/integration.php
+            tests/http.sh
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: analytics-for-woocommerce
           path: dist/*.zip
+  release:
+    needs: [syntax, verify]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: analytics-for-woocommerce
+          path: dist
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

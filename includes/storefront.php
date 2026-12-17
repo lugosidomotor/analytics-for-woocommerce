@@ -5,6 +5,9 @@ defined('ABSPATH') || exit;
 
 final class Storefront {
     public static function hooks(): void {
+        add_filter('rocket_delay_js_exclusions',static function ($items) {
+            return array_merge($items,['window.afwConfig','/analytics-for-woocommerce/assets/store.js','afw-store-js']);
+        });
         add_action('wp_enqueue_scripts',[self::class,'enqueue']);
         add_filter('woocommerce_available_variation',static function ($data,$parent,$variation) {
             if (active() && is_array($data)) {
@@ -13,6 +16,9 @@ final class Storefront {
             return $data;
         },20,3);
         add_action('woocommerce_before_shop_loop_item',[self::class,'marker'],2);
+        foreach (['woocommerce/product-template','woocommerce/product-collection','woocommerce/all-products','core/query'] as $block) {
+            add_filter('render_block_'.$block,[self::class,'block_list']);
+        }
         add_action('woocommerce_add_to_cart',[self::class,'added'],50,3);
         add_action('woocommerce_cart_item_removed',[self::class,'removed'],50,2);
         add_action('woocommerce_after_cart_item_quantity_update',[self::class,'quantity'],50,4);
@@ -24,7 +30,35 @@ final class Storefront {
         if (!active() || !$product instanceof \WC_Product) {
             return;
         }
-        echo '<span hidden data-afw-item="'.esc_attr(wp_json_encode(Events::item($product))).'"></span>';
+        echo '<span hidden '.($product->is_type('variable') ? 'data-afw-group="1" ' : '').
+            'data-afw-item="'.esc_attr(wp_json_encode(Events::item($product))).'"></span>';
+    }
+
+    public static function block_list(string $html): string {
+        if (!active() || !class_exists('\WP_HTML_Tag_Processor') || str_contains($html,'data-afw-item=')) {
+            return $html;
+        }
+        $tags = new \WP_HTML_Tag_Processor($html);
+        while ($tags->next_tag()) {
+            $classes = (string) $tags->get_attribute('class');
+            if (!preg_match('/(?:^|\s)(?:wc-block-product|wc-block-grid__product|product)(?:\s|$)/',$classes)
+                || !preg_match('/(?:^|\s)post-(\d+)(?:\s|$)/',$classes,$m)) {
+                continue;
+            }
+            $product = wc_get_product((int)$m[1]);
+            if ($product && $product->get_status() === 'publish') {
+                $tags->set_attribute('data-afw-item',wp_json_encode(Events::item($product)));
+                if ($product->is_type('variable')) {
+                    $tags->set_attribute('data-afw-group','1');
+                }
+            }
+        }
+        return $tags->get_updated_html();
+    }
+
+    private static function cart(): array {
+        $lines = WC()->cart ? WC()->cart->get_cart() : [];
+        return Events::basket(array_map([Events::class,'cart_item'],$lines));
     }
 
     public static function enqueue(): void {
@@ -33,7 +67,7 @@ final class Storefront {
         }
         $s = settings();
         $config = [
-            'mode'=>$s['mode'],'ga'=>$s['ga'],'pixel'=>$s['pixel'],'ads'=>$s['ads'],'label'=>$s['label'],
+            'mode'=>$s['mode'],'ga'=>$s['ga'],'pixel'=>$s['pixel'],'ads'=>$s['ads'],'label'=>$s['label'],'enhanced'=>$s['enhanced'],
             'endpoint'=>\WC_AJAX::get_endpoint('afw_events'),
             'currency'=>get_woocommerce_currency(),'decimals'=>wc_get_price_decimals(),
             'page'=>'other',
@@ -42,14 +76,21 @@ final class Storefront {
             $config['page'] = 'receipt';
         } elseif (is_checkout() || is_cart()) {
             $config['page'] = is_cart() ? 'cart' : 'checkout';
-            $lines = WC()->cart ? WC()->cart->get_cart() : [];
-            $config['cart'] = Events::basket(array_map([Events::class,'cart_item'],$lines));
+            $config['cart'] = self::cart();
         } elseif (is_product() && ($product = wc_get_product(get_queried_object_id()))) {
             $config['page'] = 'product';
             $config['product'] = Events::item($product);
             $config['variable'] = $product->is_type('variable');
         }
-        $config['list'] = is_product_category() ? single_term_title('',false) : (is_shop() ? 'Shop' : 'Related products');
+        $config['list'] = match (true) {
+            is_search() => 'Search results',
+            is_product_category(), is_product_tag() => single_term_title('',false),
+            is_shop() => 'Shop',
+            is_front_page() => 'Home',
+            is_product() => 'Related products',
+            is_cart() => 'Cross-sells',
+            default => 'Products',
+        };
         wp_enqueue_script('afw-store',plugins_url('assets/store.js',FILE),[],VERSION,true);
         wp_add_inline_script('afw-store','window.afwConfig='.wp_json_encode($config,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_QUOT|JSON_HEX_APOS).';','before');
     }
@@ -89,14 +130,26 @@ final class Storefront {
         $line = $cart->get_cart_item($key);
         // WC also emits this hook before add_to_cart for an existing line.
         if (active() && $line && $qty != $old && !in_array('add_to_cart',wp_list_pluck(debug_backtrace(DEBUG_BACKTRACE_IGNORE_ARGS,9),'function'),true)) {
-            unset($line['line_total']);
-            self::record($qty > $old ? 'add_to_cart' : 'remove_from_cart',$line,abs((int)$qty-(int)$old));
+            if ($qty < $old) {
+                $line['quantity'] = $old;
+                self::record('remove_from_cart',$line,$old-$qty);
+                return;
+            }
+            // Woo recalculates coupons after this hook, including batch updates.
+            $after = static function ($updated) use ($key,$qty,$old,&$after) {
+                remove_action('woocommerce_after_calculate_totals',$after,50);
+                $line = $updated->get_cart_item($key);
+                if ($line) {
+                    self::record('add_to_cart',$line,$qty-$old);
+                }
+            };
+            add_action('woocommerce_after_calculate_totals',$after,50);
         }
     }
 
     public static function endpoint(): void {
         nocache_headers();
-        if (!active() || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' ||
+        if (!active() || (isset($_POST['mode']) && $_POST['mode'] !== settings()['mode']) || ($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' ||
             ($_SERVER['HTTP_X_AFW_REQUEST'] ?? '') !== '1' ||
             (isset($_SERVER['HTTP_ORIGIN']) && !is_allowed_http_origin($_SERVER['HTTP_ORIGIN']))) {
             wp_send_json([],403);
@@ -112,6 +165,10 @@ final class Storefront {
                 wp_send_json([],403);
             }
             $result['purchase'] = self::receipt($order,$grants);
+        } elseif (isset($_POST['cart'])) {
+            if ($grants['analytics'] || $grants['marketing']) {
+                $result['cart'] = self::cart();
+            }
         } elseif (WC()->session) {
             $list = WC()->session->get('afw_events',[]);
             WC()->session->__unset('afw_events');
@@ -127,13 +184,21 @@ final class Storefront {
 
     public static function receipt(\WC_Order $order,array $grants): array {
         if (!Orders::eligible($order)) {
+            if ($order->has_status(['pending','on-hold'])) {
+                foreach (['ga','meta','ads'] as $channel) {
+                    if (destination($channel) && allowed($channel,$grants) && Orders::permits($order,$channel)
+                        && ($channel !== 'ga' || !server('ga'))) {
+                        return ['pending'=>true];
+                    }
+                }
+            }
             return [];
         }
         global $wpdb;
         $lock = 'afw-' . md5(DB_NAME.':'.$wpdb->prefix.':'.$order->get_id());
         $held = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 2)', $lock));
-        if ((string)$held === '0') {
-            return [];
+        if ((string)$held !== '1') {
+            return ['pending'=>true];
         }
         try {
             return self::claim($order,$grants);
@@ -167,6 +232,11 @@ final class Storefront {
         }
         if ($result) {
             $result['data'] = Events::order($order);
+            foreach (['meta','ads'] as $channel) {
+                if (!empty($result[$channel])) {
+                    $result[$channel.'Value'] = Events::conversion_value($order,$result['data'],$channel);
+                }
+            }
             $result['eventId'] = event_id($order->get_id());
         }
         return $result;
