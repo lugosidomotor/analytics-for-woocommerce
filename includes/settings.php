@@ -6,7 +6,7 @@ defined('ABSPATH') || exit;
 function settings(): array {
     return (array) get_option('afw_settings', []) + [
         'mode'=>'test', 'ga'=>'', 'pixel'=>'', 'ads'=>'', 'label'=>'',
-        'mp'=>false, 'capi'=>false, 'enhanced'=>false, 'hold'=>false, 'profit'=>false,
+        'mp'=>false, 'capi'=>false, 'enhanced'=>false, 'hold'=>false, 'profit'=>false, 'capi_funnel'=>false,
         'ads_gross'=>false, 'meta_gross'=>false, 'matching'=>false, 'purge'=>false,
     ];
 }
@@ -91,6 +91,7 @@ function install(): void {
         KEY history (mode,state,id),
         KEY retention (created)
     ) " . $wpdb->get_charset_collate() . ';');
+    MetaQueue::install();
     update_option('afw_schema', VERSION, false);
     if (class_exists('WooCommerce')) {
         Queue::migrate();
@@ -99,8 +100,10 @@ function install(): void {
 
 function deactivate(): void {
     if (function_exists('as_unschedule_all_actions') && did_action('action_scheduler_init')) {
+        as_unschedule_all_actions('afw_meta_drain', [], 'afw');
         as_unschedule_all_actions('afw_drain', [], 'afw');
     }
     wp_clear_scheduled_hook('afw_drain');
+    MetaQueue::clear();
     wp_clear_scheduled_hook('afw_cleanup');
 }

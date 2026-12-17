@@ -149,7 +149,10 @@ final class Events {
     }
 
     public static function meta(array $data): array {
-        $result = ['currency'=>$data['currency'], 'value'=>$data['value'], 'order_id'=>$data['transaction_id']];
+        $result = ['currency'=>$data['currency'], 'value'=>$data['value']];
+        if (isset($data['transaction_id'])) {
+            $result['order_id'] = $data['transaction_id'];
+        }
         if (!empty($data['items'])) {
             $result += [
                 'content_type'=>'product', 'content_ids'=>array_column($data['items'], 'item_id'),

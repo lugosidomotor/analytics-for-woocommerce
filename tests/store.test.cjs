@@ -9,6 +9,7 @@ function setup(overrides={}, grants={}, result={}, env={}) {
   const calls = [], handlers = {}, scripts = [], previews = [], fetches = [], jquery = {};
   const root = {
     afwConfig:{mode:'live',ga:'G-TEST123456',ads:'AW-1234567',pixel:'123456789',currency:'HUF',endpoint:'/?wc-ajax=afw_events',...overrides},
+    crypto:require("node:crypto").webcrypto,addEventListener:(name,fn)=>{handlers[name]=fn;},
     afwConsent:grants, dispatchEvent:e=>previews.push(e.detail),
     fbq:(...args)=>calls.push(args), jQuery:()=>({on(name,fn){ jquery[name]=fn; return this; }})
   };
@@ -30,9 +31,9 @@ function setup(overrides={}, grants={}, result={}, env={}) {
     }
   });
   vm.runInNewContext(src,{window:root,document:doc,jQuery:root.jQuery,
-    CustomEvent:class {constructor(k,v){this.detail=v.detail;}},URL,URLSearchParams,setTimeout:env.timer||setTimeout,
+    CustomEvent:class {constructor(k,v){this.detail=v.detail;}},URL,URLSearchParams,clearTimeout,setTimeout:env.timer||setTimeout,
     location:new URL(env.url||'https://store.test/checkout/order-received/1/?key=local-only'),
-    fetch:async (url,args)=>{fetches.push([url,args]);return {ok:true,json:async()=>typeof result==='function'?result():result};}
+    fetch:async (url,args)=>{fetches.push([url,args]);if(env.fetch) return env.fetch(url,args);return {ok:true,json:async()=>typeof result==='function'?result():result};}
   });
   const commands = ()=>(root.dataLayer||[]).map(x=>Array.from(x));
   return {calls,scripts,previews,fetches,handlers,jquery,doc,commands,
@@ -154,4 +155,77 @@ test('checkout step waits for updated coupon amount',async()=>{
   t.jquery[Object.keys(t.jquery).find(k=>k.includes('updated_checkout'))]();
   await t.handlers.change({target:{name:'payment_method',value:'cash',checked:true}});
   assert.equal(t.commands().find(a=>a[1]==='add_payment_info')[2].value,1000);
+});
+
+const funnel = {url:'/?wc-ajax=afw_meta',page:'signed-page',view:'signed-parent',checkout:'signed-cart'};
+const metaBatch = t=>t.fetches.filter(([url])=>url.searchParams.get('wc-ajax')==='afw_meta' )
+  .flatMap(([,args])=>JSON.parse(args.body.get('batch')||'[]'));
+
+test('Meta pairs PageView and each variant with matching IDs in a single batch',()=>{
+  const t=setup({page:'product',funnel,product:{...item,item_id:'55270'},variable:true},both);
+  t.jquery.found_variation(null,{afw_item:item,afw_view:'signed-variant'});
+  t.jquery.found_variation(null,{afw_item:item,afw_view:'signed-variant'});
+  assert.equal(t.fetches.length,0);
+  t.handlers.pagehide();
+  t.handlers.pagehide();
+  const events=metaBatch(t);
+  assert.equal(t.fetches.length,1);
+  assert.equal(t.fetches[0][1].keepalive,true);
+  assert.deepEqual(events.map(e=>e.proof),['signed-page','signed-parent','signed-variant']);
+  assert.deepEqual(events.map(e=>e.id),t.calls.filter(a=>a[0]==='trackSingle').map(a=>a[4].eventID));
+  assert.equal(new Set(events.map(e=>e.id)).size,3);
+  assert.ok(!t.fetches[0][1].body.toString().includes('local-only'));
+});
+test('checkout uses current proof and payment details never leave the browser for CAPI',async()=>{
+  const t=setup({funnel,page:'checkout',cart:basket},both,{cart:{...basket,value:1000},checkoutProof:'coupon'});
+  await t.jquery[Object.keys(t.jquery).find(k=>k.includes('updated_checkout'))]();
+  await t.handlers.change({target:{name:'payment_method',value:'gateway',checked:true}});
+  t.handlers.pagehide();
+  const events=metaBatch(t);
+  assert.deepEqual(events.map(e=>e.name),['PageView','InitiateCheckout','AddPaymentInfo']);
+  assert.deepEqual(events.map(e=>e.proof),['signed-page','signed-cart','coupon']);
+  assert.ok(!JSON.stringify(events).includes('gateway'));
+});
+test('WooCommerce cart and purchase IDs never enter the browser relay',async()=>{
+  const t=setup({funnel,page:'receipt'},both,{...receipt,events:[{
+    name:'add_to_cart',consent:both,data:basket,eventId:'woo-cart-id'
+  }]});
+  await new Promise(setImmediate);
+  await t.handlers['wc-blocks_added_to_cart']();
+  await t.handlers['wc-blocks_added_to_cart']();
+  t.handlers.pagehide();
+  assert.equal(t.calls.filter(a=>a[2]==='AddToCart').length,1);
+  assert.equal(t.calls.find(a=>a[2]==='AddToCart')[4].eventID,'woo-cart-id');
+  assert.equal(t.calls.find(a=>a[2]==='Purchase')[4].eventID,'stable');
+  assert.deepEqual(metaBatch(t).map(e=>e.name),['PageView']);
+});
+test('marketing refusal, withdrawal before flush, and test mode',()=>{
+  const jar=new Map();
+  const t=setup({funnel},{analytics:true},{},{jar});
+  t.handlers.pagehide();
+  assert.equal(t.fetches.length,0);
+  assert.ok(!jar.has('afw_meta_sid'));
+  t.consent(both);
+  assert.ok(jar.has('afw_meta_sid'));
+  t.consent({});
+  t.handlers.pagehide();
+  assert.ok(!jar.has('afw_meta_sid'));
+  assert.equal(t.fetches.length,1);
+  assert.ok(t.fetches[0][1].body.has('revoke'));
+  assert.deepEqual(metaBatch(t),[]);
+  const preview=setup({mode:'test',funnel},both);
+  preview.handlers.pagehide();
+  assert.equal(preview.scripts.length+preview.calls.length,0);
+  assert.equal(metaBatch(preview)[0].id,preview.previews.find(p=>p.name==='PageView').eventId);
+});
+test('a temporary relay error retries with identical event IDs',async()=>{
+  const timers=[];
+  let attempts=0;
+  const t=setup({funnel},both,{},{timer:fn=>timers.push(fn),fetch:()=>({status:++attempts===1?503:200})});
+  timers.shift()();
+  await new Promise(setImmediate);
+  timers.shift()();
+  const events=metaBatch(t);
+  assert.equal(events.length,2);
+  assert.equal(events[0].id,events[1].id);
 });

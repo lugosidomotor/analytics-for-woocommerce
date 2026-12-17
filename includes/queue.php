@@ -41,13 +41,17 @@ final class Queue {
         if ($due === null) {
             return;
         }
-        $when = max(time()+2,(int)$due);
+        self::schedule('afw_drain',(int)$due);
+    }
+
+    public static function schedule(string $hook,int $due): void {
+        $when = max(time()+2,$due);
         $scheduled = as_get_scheduled_actions([
-            'hook'=>'afw_drain','group'=>'afw','status'=>'pending','per_page'=>1,
+            'hook'=>$hook,'group'=>'afw','status'=>'pending','per_page'=>1,
             'date'=>$when,'date_compare'=>'<=',
         ],'ids');
         if (!$scheduled) {
-            as_schedule_single_action($when,'afw_drain',[],'afw');
+            as_schedule_single_action($when,$hook,[],'afw');
         }
     }
 
@@ -273,12 +277,6 @@ final class Queue {
                 }
             }
         } else {
-            $version = (string)apply_filters('afw_meta_api_version',self::META_VERSION);
-            if (!preg_match('/^v\d{1,3}\.\d{1,2}$/D',$version)) {
-                return ['failed','invalid_meta_version'];
-            }
-            $url = 'https://graph.facebook.com/'.$version.'/'.$row->destination.'/events';
-            $headers['Authorization'] = 'Bearer '.secret('meta');
             $email = Orders::email_hash($order);
             $user = array_filter([
                 'em'=>$email ? [$email] : [], 'fbp'=>$ctx['fbp'] ?? '', 'fbc'=>$ctx['fbc'] ?? '',
@@ -292,17 +290,35 @@ final class Queue {
             if (!$user) {
                 return ['skipped','no_match_data'];
             }
-            $body = ['data'=>[[
+            return self::meta([[
                 'event_name'=>'Purchase','event_time'=>(int)$row->created,'action_source'=>'website',
                 'event_source_url'=>wc_get_checkout_url(),'event_id'=>event_id($order->get_id()),
                 'user_data'=>$user,'custom_data'=>Events::meta($data),
-            ]]];
+            ]],$row->destination,$row->mode);
         }
+        return self::deliver($url,$headers,$body,$row->mode);
+    }
+
+    public static function meta(array $events,string $pixel,string $mode): array {
+        $version = (string)apply_filters('afw_meta_api_version',self::META_VERSION);
+        if (!preg_match('/^v\d{1,3}\.\d{1,2}$/D',$version)) {
+            return ['failed','invalid_meta_version'];
+        }
+        if (!active() || !server('meta') || $mode !== settings()['mode'] || $pixel !== destination('meta')
+            || !preg_match('/^[0-9]{5,25}$/D',$pixel) || ($mode === 'live' && !secret('meta'))) {
+            return ['failed','check_config'];
+        }
+        $url = 'https://graph.facebook.com/'.$version.'/'.$pixel.'/events';
+        $headers = ['Content-Type'=>'application/json','Authorization'=>'Bearer '.secret('meta')];
+        return self::deliver($url,$headers,['data'=>$events],$mode);
+    }
+
+    private static function deliver(string $url,array $headers,array $body,string $mode): array {
         $json = wp_json_encode($body);
         if (!$json) {
             return ['failed','json'];
         }
-        if ($row->mode === 'test') {
+        if ($mode === 'test') {
             return ['test','not_sent'];
         }
         $response = wp_safe_remote_post($url,['timeout'=>8,'redirection'=>0,'headers'=>$headers,'body'=>$json]);
@@ -311,8 +327,8 @@ final class Queue {
         }
         $code = wp_remote_retrieve_response_code($response);
         if ($code >= 200 && $code < 300) {
-            if ($channel === 'meta' && empty(json_decode(wp_remote_retrieve_body($response),true)['events_received'])) {
-                return ['failed','meta_not_accepted'];
+            if (isset($body['data']) && (int)(json_decode(wp_remote_retrieve_body($response),true)['events_received'] ?? 0) !== count($body['data'])) {
+                return ['pending','meta_count_mismatch'];
             }
             return ['sent','http_'.$code];
         }

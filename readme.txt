@@ -6,7 +6,7 @@ Tested up to: 7.2
 Requires PHP: 8.1
 WC requires at least: 8.5
 WC tested up to: 11.3
-Stable tag: 1.0.1
+Stable tag: 1.1.0
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -15,7 +15,7 @@ GA4, Google Ads and Meta tracking with separate analytics and marketing consent,
 == Description ==
 
 Built for my own store. Test on a staging site first. For custom integrations see https://lugosidomotor.hu.
-Includes a Hungarian admin screen, CookieYes integration, Google and Meta XML checks, optional GA4 Measurement Protocol purchases and refunds, and Meta Conversions API purchases.
+Includes a Hungarian admin screen, CookieYes integration, Google and Meta XML checks, optional GA4 Measurement Protocol purchases and refunds, and Meta Conversions API for purchases and five optional storefront events.
 The default purchase value is discounted net merchandise. Shipping, tax and fees are separate. Direct Google Ads purchases require the browser.
 
 == Installation ==
@@ -29,11 +29,15 @@ The default purchase value is discounted net merchandise. Shipping, tax and fees
 
 Live analytics uses Google Analytics after analytics consent. Advertising uses Google Ads and Meta Pixel after marketing consent.
 Browser and server events may include product IDs, transaction IDs, values, campaign and session information. Optional matching uses hashed contact data. Meta server events can include the IP address and user agent.
+The optional storefront relay uses an hour-long afw_meta_sid cookie after marketing consent. Pending live event data is encrypted and expires after an hour. WP-Cron handles cleanup.
 An administrator can send a synthetic event to the Google validation endpoint in live mode.
 Google terms and privacy https://marketingplatform.google.com/about/analytics/terms/us/ and https://policies.google.com/privacy
 Meta terms and privacy https://www.facebook.com/legal/technology_terms and https://www.facebook.com/privacy/policy/
 
 == Changelog ==
+
+= 1.1.0 =
+* Optional consent-gated Meta CAPI for PageView, ViewContent, AddToCart, InitiateCheckout and AddPaymentInfo, with shared Pixel event IDs and asynchronous batches.
 
 = 1.0.1 =
 * Campaign attribution, delayed payments, variable product lists, proportional refunds, on-demand delivery and expanded feed diagnostics.

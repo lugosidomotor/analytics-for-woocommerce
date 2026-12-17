@@ -33,6 +33,7 @@ final class Admin {
         return [
             'mp'=>'GA4 vásárlások és visszatérítések küldése a szerverről (AFW_GA_SECRET)',
             'capi'=>'Meta Conversions API a böngészős vásárlás mellett (AFW_META_TOKEN)',
+            'capi_funnel'=>'A vásárlás előtti öt Meta-eseményt is küldje el szerverről (CAPI és marketingengedély szükséges)',
             'enhanced'=>'Google Ads Enhanced Conversions a normalizált e-mail SHA-256 lenyomatával',
             'hold'=>'A fizetésre váró „on-hold” rendeléseket is tekintse vásárlásnak',
             'ads_gross'=>'Google Ads közvetlen vásárlásnál a bruttó végösszeg szállítással és díjakkal',
@@ -74,7 +75,13 @@ final class Admin {
             foreach (self::switches() as $key=>$label) {
                 $new[$key] = !empty($_POST[$key]);
             }
+            if ($new['capi_funnel'] && (!$new['capi'] || !$new['pixel'])) {
+                wp_die('A további Meta-eseményekhez Pixel azonosító és bekapcsolt Meta Conversions API szükséges.');
+            }
             if ($mode === 'live') {
+                if ($new['capi_funnel'] && !function_exists('sodium_crypto_secretbox')) {
+                    wp_die('A Meta-események átmeneti tárolásához a PHP Sodium bővítmény szükséges.');
+                }
                 if (!$new['ga'] && !$new['pixel'] && !$new['ads']) {
                     wp_die('Éles méréshez legalább egy célazonosító kell.');
                 }
@@ -243,6 +250,9 @@ final class Admin {
         <input type="hidden" name="action" value="afw_update">
         <?php wp_nonce_field('afw_update','_wpnonce',false); ?>
         <section><h2>Küldési sor</h2>
+        <?php if ($s['capi_funnel']) : ?>
+        <p>Vásárlás előtti Meta-események az elmúlt órában · <?php echo esc_html(MetaQueue::summary()); ?></p>
+        <?php endif; ?>
         <p>Legutóbbi feldolgozás · <?php echo esc_html($last ? wp_date('Y-m-d H:i',$last) : 'még nem futott'); ?>. Üres sor esetén nincs ütemezett küldés.</p>
         <?php if ($overdue) : ?><p><strong><?php echo (int)$overdue; ?> esemény legalább 10 perce késik. Ellenőrizd a WP-Cront és az afw_drain feladatot.</strong></p><?php endif; ?>
         <button class="button" name="wake" value="1">Függő küldések ütemezése</button>

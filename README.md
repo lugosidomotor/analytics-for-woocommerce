@@ -9,13 +9,13 @@
 
 ## Mit változtat az átállás?
 
-A bővítmény a vásárlásnál a kiválasztott változat azonosítóját és a kedvezményekkel csökkentett nettó termékértéket használja. Az ismételt státuszváltás és a köszönőoldal frissítése ellen adatbázisos védelem működik. Külön előfizetés nélkül elérhető a GA4 szerveres vásárlás és visszatérítés, a Meta CAPI vásárlás és a helyi XML-ek ellenőrzése.
+A bővítmény a vásárlásnál a kiválasztott változat azonosítóját és a kedvezményekkel csökkentett nettó termékértéket használja. Az ismételt státuszváltás és a köszönőoldal frissítése ellen adatbázisos védelem működik. Külön előfizetés nélkül elérhető a GA4 szerveres vásárlás és visszatérítés, a Meta CAPI a megtekintéstől a vásárlásig, valamint a helyi XML-ek ellenőrzése.
 
 **Az érték alapja megváltozhat.** Ha korábban 27% áfával, szállítás nélkül 127 000 Ft-ot mértél, ugyanarra a kosárra most 100 000 Ft jut. Azonos költés mellett a jelentett ROAS így 21,26%-kal kisebb. A 0,7874-es szorzó csak ennél az összehasonlításnál érvényes. Vegyes adókulcsok, szállítás, díjak vagy eltérő engedélyek esetén a saját rendeléseidből számolj. Jelöld meg a váltás napját, és egyeztetés után dönts a cél-ROAS-ról. A közvetlen Ads és a Meta külön kapcsolóval továbbra is használhatja a teljes bruttó végösszeget. A választás a rendeléskor rögzül.
 
 ## Beállítás és átállás
 
-1. Telepítsd az [1.0.1 kiadáshoz](https://github.com/lugosidomotor/analytics-for-woocommerce/releases/tag/v1.0.1) csatolt ZIP-et a WordPress Bővítmények → Új bővítmény hozzáadása → Bővítmény feltöltése menüben. WooCommerce 8.5+, WordPress 6.5+, PHP 8.1+ szükséges.
+1. Telepítsd a megfelelő verzióhoz készült telepítő ZIP-et a WordPress Bővítmények → Új bővítmény hozzáadása → Bővítmény feltöltése menüben. WooCommerce 8.5+, WordPress 6.5+, PHP 8.1+ szükséges.
 2. A **WooCommerce → Google és Meta** oldalon add meg a meglévő GA4 mérési azonosítót és a Meta Pixel numerikus azonosítóját. Opcionálisan add meg a Google Ads AW-azonosítót és a vásárlási konverzió címkéjét. Ha Adsben már a GA4-import az elsődleges vásárlási cél, a közvetlen címkét hagyd üresen vagy csak másodlagos célként használd.
 3. A beállításokat először a webshop tesztpéldányán próbáld ki. PixelYourSite mellett a tesztmód működik, az éles AFW-küldés szünetel. A PixelYourSite saját küldése ilyenkor tovább működhet. Az önálló hálózati próbához kapcsold ki a többi mérőt a tesztpéldányon. Ellenőrizd a sablonban, GTM-ben és más bővítményekben található címkéket is. A Barion külön integráció.
 4. Állítsd be a CookieYes kategóriáit. Hozzájárulás nélkül nincs külső címkebetöltés. A nyilvános lapok gyorsítótárazhatók. A kosár, pénztár, köszönőoldal és a wc-ajax kérések maradjanak a megosztott gyorsítótáron kívül. Mentéskor a bővítmény meghívja a WP Rocket gyorsítótár-ürítését, ha elérhető. A konfigurációt és a store.js fájlt kizárja a WP Rocket JS-késleltetéséből. Verzióváltáskor ürítsd a lap- és CDN-gyorsítótárat, és ellenőrizd a betöltést interakció nélkül.
@@ -37,7 +37,24 @@ A beállítási oldal csak a kulcs jelenlétét jelzi. A GA4 API-kulcs a Google 
 |---|---|---|
 | GA4 | Oldal, terméklista, termékkattintás, változat, kosár, pénztár, szállítás, fizetés | Bekapcsolt Measurement Protocol mellett a vásárlás és visszatérítés kizárólag innen megy. Enélkül a vásárlás a köszönőoldalon indul. |
 | Google Ads | Dinamikus remarketing, külön címkével vásárlás, külön engedéllyel e-mail-alapú Enhanced Conversions | Automatikus Ads-konverziókorrekció nincs. A visszavonáshoz a rendelési exportot és az Ads saját korrekciós folyamatát használd. |
-| Meta | PageView, ViewContent, AddToCart, InitiateCheckout, AddPaymentInfo, Purchase | A CAPI Purchase a böngészős vásárlással közös eseményazonosítót használ. |
+| Meta | PageView, ViewContent, AddToCart, InitiateCheckout, AddPaymentInfo, Purchase | A Purchase külön rendelési sorból megy ki. A többi öt esemény szerveres küldése együtt kapcsolható be. |
+
+### Meta a vásárlás előtt
+
+Az 1.1.0 verzióban a WooCommerce → Google és Meta oldalon először add meg a Pixel azonosítót, majd jelöld be a **Meta Conversions API** és **A vásárlás előtti öt Meta-eseményt is küldje el szerverről** kapcsolót. A második alapból ki van kapcsolva, így a frissítés nem bővíti automatikusan az adatküldést. Élesben szükséges az `AFW_META_TOKEN`, a Sodium és a működő Action Scheduler. Ürítsd az oldal- és CDN-gyorsítótárat. A `wc-ajax=afw_meta` végpont maradjon a megosztott gyorsítótáron kívül.
+
+| Esemény | Honnan érkezik a szerveres adat? |
+|---|---|
+| PageView, ViewContent | A böngésző jelzi a megtekintést. A szerver által aláírt adatok tartalmazzák az oldal címét lekérdezés nélkül, a termék vagy változat azonosítóját és árát. |
+| AddToCart | A WooCommerce kosárművelete közvetlenül sorba állítja a kosárba tett mennyiséget. A Pixel ugyanezt az eseményazonosítót kapja a kosár válaszában. |
+| InitiateCheckout, AddPaymentInfo | A böngésző jelzi a pénztár megnyitását és a fizetési mód kiválasztását. A szerver a WooCommerce által aláírt kosárértéket és tételeket használja. Fizetési adatot ez a két esemény nem tartalmaz. |
+| Purchase | A WooCommerce rendelési állapota indítja a szerveres küldést. Az új böngészős végpont vásárlást vagy kosármódosítást nem fogad el. |
+
+A Pixel és a CAPI közös eseménynevet és [eseményazonosítót](https://developers.facebook.com/docs/marketing-api/conversions-api/deduplicate-pixel-and-server-events/) kap. A böngésző 650 ms alatt gyűjti össze a jelzéseket, és a lap elhagyásakor is megkísérli a továbbítást. Ez jellemzően egy további, saját szerverre menő kérés marketingengedélyes oldalmegtekintésenként. A böngészőt igénylő négy eseményhez működő JavaScript szükséges. A megtekintési adatok aláírása hét napig érvényes, ezért a HTML gyorsítótárának ennél rövidebb lejáratot állíts be.
+
+A vásárlás előtti eseményeket az `afw_meta_drain` háttérfeladat legfeljebb 50-es kötegekben továbbítja. Átmeneti hibánál vagy részleges visszaigazolásnál azonos azonosítókkal legfeljebb hat kísérlet történik. Egy óránál régebbi eseményt nem küld ki. Az admin külön mutatja az utolsó óra állapotait. Tesztmódban csak helyi ellenőrzés és naplózás van, a Meta felé nincs küldés.
+
+A bővítmény marketingengedéllyel egyórás, véletlen `afw_meta_sid` sütit használ. A szerver az IP-címet, böngészőazonosítót és elérhető Meta-sütiket használja az egyeztetéshez. Az új öt eseményhez nem kér be nevet, e-mailt vagy telefont. A várakozó tartalmat a WordPress kulcsaival titkosítva tárolja, végállapotban kiüríti. Az óránkénti takarítás törli a lejárt sorokat, működő WP-Cron szükséges hozzá. A böngészőben jelzett visszavonás törli a helyi köteget, és kéri az adott sütihez tartozó szerveres sorok törlését. A már elküldött kéréseket ez nem vonja vissza. Központi tiltáshoz az `afw_meta_event_allowed` szűrő a döntést, az álnevesített látogatói kulcsot és az esemény nevét kapja.
 
 ### Mérés és egyeztetés
 
@@ -61,7 +78,7 @@ A bővítmény az engedélyezett első és legutóbbi kampányparamétereket, ka
 
 A Google részére megadott oldalcímbe a támogatott UTM-mezők analitikai, a kattintási azonosítók marketingengedéllyel kerülhetnek be. A köszönőoldalon a teljes lekérdezés kimarad. Kampánynevekbe ne írj személyes adatot. A friss UTM-eket a szerver is átadhatja a [campaign_details](https://developers.google.com/analytics/devguides/collection/protocol/ga4/reference/events?client_type=gtag) eseménnyel. A GA-azonosítók és a friss kampány jelölése legfeljebb 30 percig élő külön sütiket kapnak.
 
-A Meta szerveroldalon csak vásárlást kap. A külön engedélyezhető bővített egyeztetés SHA-256 lenyomatként továbbíthat telefonszámot, nevet, települést, irányítószámot, országot és regisztrált vásárlói azonosítót. A lenyomat is személyes adat lehet. Bekapcsolás előtt ellenőrizd az adatkezelési feltételeket. Az `afw_meta_api_version` szűrő az alapértelmezett `v26.0` verziót írja felül.
+A Meta a szerverről alapbeállításban csak a CAPI bekapcsolásakor kap vásárlást. A külön engedélyezhető bővített egyeztetés SHA-256 lenyomatként továbbíthat telefonszámot, nevet, települést, irányítószámot, országot és regisztrált vásárlói azonosítót. A lenyomat is személyes adat lehet. Bekapcsolás előtt ellenőrizd az adatkezelési feltételeket. Az `afw_meta_api_version` szűrő az alapértelmezett `v26.0` verziót írja felül.
 
 A lezárt mérési napló és kapcsolódó régi kontextusa 180 nap elteltével, napi kötegelt takarítással törlődik. A korábbi rendeléseket a rendszer ezután nem méri újra és automatikus korrekciót sem küld róluk. Napló nélküli rendeléseknél a WooCommerce anonimizálása törli a kontextust. Az eltávolítás alapból megőrzi az adatokat. Az adminban előre választható végleges törlés a bővítmény eltávolításakor.
 
@@ -81,6 +98,8 @@ window.addEventListener('afw:preview', e => console.log(e.detail))
 
 6. Elkülönített éles mérési célon ellenőrizd az UTM-es belépést és valódi hirdetési kattintásnál a `_gcl_aw` sütit a megfelelő engedélyekkel. Nézd meg a GA4 DebugView-ban az oldalcímet, a kampányforrást a feldolgozott riportban és a köszönőoldal URL-jéből a kulcs hiányát a Google-kérésben. A Google [validációs végpontja](https://developers.google.com/analytics/devguides/collection/protocol/ga4/validating-events) csak a minta formátumát ellenőrzi.
 7. Mérd meg az átirányításos fizetés visszaérkezése és a rendelés jóváhagyása közötti időt. A terhelés változását azonos forgalmú időszakokra, a Cloudflare és az eredeti szerver naplói alapján hasonlítsd össze. Vedd figyelembe az új `wc-ajax=afw_events` kéréseket is.
+
+8. A további Meta-események kapcsolójával ellenőrizd a termékoldalt, a változatváltást, a kosárba helyezést és a pénztárat. Hasonlítsd össze az `afw:preview` Meta-események azonosítóit a helyi mérési adatokkal. Elkülönített élő tesztpixelen ellenőrizd a böngészős és szerveres eseménypárokat, valamint a deduplikációt a Meta Eseménykezelőben.
 
 ## Fejlesztés
 
