@@ -4,11 +4,50 @@ namespace AFW;
 defined('ABSPATH') || exit;
 
 function settings(): array {
-    return (array) get_option('afw_settings', []) + [
+    $s = (array) get_option('afw_settings', []);
+    // 1.0.1 stored a gross switch per channel. Read it as the full order total.
+    foreach (['ads','meta'] as $channel) {
+        if (!isset($s[$channel.'_value'])) {
+            $s[$channel.'_value'] = !empty($s[$channel.'_gross']) ? 'total' : 'net';
+        }
+        unset($s[$channel.'_gross']);
+    }
+    return $s + [
         'mode'=>'test', 'ga'=>'', 'pixel'=>'', 'ads'=>'', 'label'=>'',
         'mp'=>false, 'capi'=>false, 'enhanced'=>false, 'hold'=>false, 'profit'=>false,
-        'ads_gross'=>false, 'meta_gross'=>false, 'matching'=>false, 'purge'=>false,
+        'matching'=>false, 'purge'=>false,
     ];
+}
+
+// Purchase value sent to direct Google Ads conversions and Meta.
+function value_bases(): array {
+    return [
+        'net'=>'Nettó termékérték kedvezményekkel (alapértelmezett, egyezik a GA4-gyel)',
+        'items'=>'Bruttó termékérték kedvezményekkel, szállítás és díjak nélkül',
+        'total'=>'Bruttó végösszeg szállítással és díjakkal',
+    ];
+}
+
+// The Cloudflare plugin reads this list while it loads, so it is registered before plugins_loaded.
+// With APO or its page cache enabled, every afw_purge_page_cache call purges the zone.
+add_filter('cloudflare_purge_everything_actions', static function ($actions) {
+    $actions = (array) $actions;
+    $actions[] = 'afw_purge_page_cache';
+    return $actions;
+});
+
+// Cached HTML carries window.afwConfig, so a frontend change needs fresh pages everywhere.
+function purge_page_cache(): array {
+    $done = [];
+    if (function_exists('rocket_clean_domain')) {
+        rocket_clean_domain();
+        $done[] = 'rocket';
+    }
+    if (has_action('afw_purge_page_cache')) {
+        do_action('afw_purge_page_cache');
+        $done[] = 'cdn';
+    }
+    return $done;
 }
 
 function conflict(): bool {

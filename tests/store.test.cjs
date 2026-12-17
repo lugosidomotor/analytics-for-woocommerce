@@ -112,6 +112,26 @@ test('campaign allowlist preserves attribution and excludes secrets, even on rec
   assert.equal(t.commands().find(a=>a[0]==='config'&&a[1].startsWith('AW-'))[2].allow_enhanced_conversions,true);
   assert.equal(t.commands().filter(a=>a[1]==='page_view'&&a[2].send_to.startsWith('AW-')).length,1);
 });
+test('site search and Google listing parameters reach GA without becoming campaign cookies',()=>{
+  const page=t=>t.commands().find(a=>a[0]==='set')[1].page_location;
+  const jar=new Map();
+  const search=setup({},both,{}, {jar,url:'https://store.test/?s=k%C3%A1rpitos+kanap%C3%A9&post_type=product&srsltid=AfmBOox1'});
+  assert.equal(page(search),'https://store.test/?s=k%C3%A1rpitos+kanap%C3%A9&srsltid=AfmBOox1');
+  assert.equal(jar.size,0);
+  assert.equal(page(setup({},{analytics:true},{},{url:'https://store.test/?s=sofa&srsltid=AfmBOox1'})),'https://store.test/?s=sofa');
+  for (const term of ['me@example.com','06301234567','wc_order_abc']) {
+    assert.equal(page(setup({},both,{},{url:'https://store.test/?s='+encodeURIComponent(term)})),'https://store.test/');
+  }
+  assert.equal(page(setup({page:'receipt'},both,{},{url:'https://store.test/?s=sofa'})),'https://store.test/');
+});
+test('Google Ads parameters without gclid still count as the last ad click',()=>{
+  const jar=new Map();
+  setup({},both,{}, {jar,url:'https://store.test/?utm_source=newsletter&utm_medium=email'});
+  const t=setup({},both,{}, {jar,url:'https://store.test/?gad_source=1&gad_campaignid=123456'});
+  assert.equal(t.commands().find(a=>a[0]==='set')[1].page_location,'https://store.test/?gad_source=1&gad_campaignid=123456');
+  assert.equal(jar.get('afw_gad_campaignid'),'123456');
+  assert.ok(!jar.has('afw_utm_source')&&jar.get('afw_first_utm_source')==='newsletter');
+});
 test('new campaign replaces the complete last touch, preserves first, clears on revoke',()=>{
   const jar = new Map(), id='f'.repeat(370);
   setup({},both,{}, {jar,url:'https://store.test/?utm_source=facebook&utm_campaign=x&fbclid='+id});

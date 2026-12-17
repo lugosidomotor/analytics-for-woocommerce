@@ -18,12 +18,16 @@ final class Queue {
         add_action('deactivated_plugin',[self::class,'wake']);
         add_action('update_option_afw_settings',[self::class,'wake']);
         add_action('add_option_afw_settings',[self::class,'wake']);
-        add_action('action_scheduler_failed_execution',static function ($id) {
-            $action = \ActionScheduler::store()->fetch_action($id);
+        // Exceptions, fatal errors and timeouts all end a drain without its own reschedule.
+        $retry = static function ($id) {
+            $action = \ActionScheduler::store()->fetch_action((int)$id);
             if ($action->get_hook() === 'afw_drain') {
                 self::wake();
             }
-        });
+        };
+        foreach (['action_scheduler_failed_execution','action_scheduler_unexpected_shutdown','action_scheduler_failed_action'] as $hook) {
+            add_action($hook,$retry,10,1);
+        }
     }
 
     // Only on migration, configuration changes, inserts and worker completion.
@@ -124,6 +128,8 @@ final class Queue {
         } elseif ($wpdb->get_var("SELECT 1 FROM $table LIMIT 1")) {
             self::schedule_cleanup();
         }
+        // Daily safety net for open work whose worker was lost.
+        self::wake();
     }
 
     public static function add(int $id, string $channel, string $kind, int $source = 0): bool {
@@ -258,7 +264,10 @@ final class Queue {
                 'consent'=>['ad_user_data'=>$ads,'ad_personalization'=>$ads],
                 'events'=>[['name'=>$purchase ? 'purchase' : 'refund','params'=>$data]],
             ];
-            if ($purchase && !empty($ctx['fresh_campaign'])) {
+            // With auto-tagging the browser session already carries the click. A manual campaign
+            // must not override it, or the imported Ads conversion can lose its Google Ads click.
+            $tagged = array_intersect_key($ctx['campaign'] ?? [],array_flip(['gclid','gbraid','wbraid','dclid','gad_source','gad_campaignid']));
+            if ($purchase && !empty($ctx['fresh_campaign']) && !($tagged && isset($data['session_id']))) {
                 $campaign = [];
                 foreach (['source','medium','campaign','term','content','id'] as $field) {
                     if (isset($ctx['campaign']['utm_'.$field])) {

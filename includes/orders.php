@@ -41,9 +41,11 @@ final class Orders {
             return;
         }
         $ctx = ['consent'=>$grants,'mode'=>settings()['mode'], 'time'=>time()];
-        foreach (['ads_gross','meta_gross','matching'] as $flag) {
-            $ctx[$flag] = $grants['marketing'] && settings()[$flag];
+        foreach (['ads','meta'] as $channel) {
+            $basis = settings()[$channel.'_value'];
+            $ctx[$channel.'_value'] = $grants['marketing'] && isset(value_bases()[$basis]) ? $basis : 'net';
         }
+        $ctx['matching'] = $grants['marketing'] && settings()['matching'];
         if ($grants['analytics']) {
             preg_match('/^GA\d+\.\d+\.(\d+\.\d+)$/D', cookie('_ga'), $m);
             $ctx['cid'] = self::clean_cookie('afw_client_id','/^\d{1,20}\.\d{1,20}$/D') ?: ($m[1] ?? (wp_rand(100000, 2147483647).'.'.time()));
@@ -66,7 +68,7 @@ final class Orders {
                 $ctx[substr($name,1)] = self::clean_cookie($name, '/^fb\.\d+\.\d+\.[\w.~-]+$/D');
             }
         }
-        foreach (['utm_source','utm_medium','utm_campaign','utm_content','utm_term','utm_id','utm_source_platform','utm_creative_format','utm_marketing_tactic','dclid','gclid','gbraid','wbraid','fbclid'] as $key) {
+        foreach (['utm_source','utm_medium','utm_campaign','utm_content','utm_term','utm_id','utm_source_platform','utm_creative_format','utm_marketing_tactic','dclid','gclid','gbraid','wbraid','gad_source','gad_campaignid','fbclid'] as $key) {
             if (str_starts_with($key,'utm_') ? !$grants['analytics'] : !$grants['marketing']) {
                 continue;
             }

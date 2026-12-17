@@ -197,7 +197,9 @@ final class Storefront {
         global $wpdb;
         $lock = 'afw-' . md5(DB_NAME.':'.$wpdb->prefix.':'.$order->get_id());
         $held = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 2)', $lock));
-        if ((string)$held !== '1') {
+        // Busy: another request is claiming. NULL or an error means no lock support; the
+        // unique delivery key still allows each channel once, so claim without the lock.
+        if ((string)$held === '0') {
             return ['pending'=>true];
         }
         try {

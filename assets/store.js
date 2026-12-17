@@ -26,7 +26,7 @@
   const page = location.origin + location.pathname;
   const utm = ['utm_id','utm_source','utm_campaign','utm_medium','utm_term','utm_content',
     'utm_source_platform','utm_creative_format','utm_marketing_tactic'];
-  const clicks = ['gclid','gbraid','wbraid','dclid','fbclid'];
+  const clicks = ['gclid','gbraid','wbraid','dclid','gad_source','gad_campaignid','fbclid'];
   const landingTime = Date.now();
   function campaignParams() {
     const safe = new URLSearchParams();
@@ -41,6 +41,21 @@
         safe.set(key,val);
       }
     }
+    return safe;
+  }
+  // Google also reads two non-campaign parameters from the page address: the site search
+  // term for search reports and srsltid for organic Shopping. Neither becomes a campaign cookie.
+  function pageParams() {
+    const safe = campaignParams();
+    if (c.page === 'receipt') return safe;
+    const params = new URLSearchParams(location.search);
+    const term = params.get('s');
+    if (live.analytics && term && term.length <= 100 && !/[\u0000-\u001f@]|wc_order_/i.test(term)
+      && (term.match(/\d/g) || []).length < 7) {
+      safe.set('s',term);
+    }
+    const listing = params.get('srsltid');
+    if (live.marketing && listing && /^[a-zA-Z0-9_.~-]{1,512}$/.test(listing)) safe.set('srsltid',listing);
     return safe;
   }
   const preview = (channel, name, data) => {
@@ -66,7 +81,7 @@
         googleLoaded = true;
       }
       if (googleLoaded) {
-        const query = campaignParams().toString();
+        const query = pageParams().toString();
         tag('set',{page_location:page+(query?'?'+query:''),page_referrer:document.referrer.split(/[?#]/)[0]});
         tag('consent','update',flags(live));
         if (live.analytics && !old.analytics && c.ga) {

@@ -130,6 +130,11 @@ ob_start();
 Admin::page();
 $html=ob_get_clean();
 check_afw(str_contains($html,'AFW_GA_SECRET') && !str_contains($html,'test-only'),'admin contains no token');
+$image = wp_insert_attachment(['post_title'=>'Feed image','post_mime_type'=>'image/jpeg','post_status'=>'inherit'],'feed.jpg');
+$parent->set_image_id($image);
+$parent->save();
+$p->set_image_id($image);
+$p->save();
 $dir = wp_get_upload_dir()['basedir'].'/xml-feeds';
 wp_mkdir_p($dir);
 file_put_contents($dir.'/google.xml','<rss xmlns:g="http://base.google.com/ns/1.0"><channel><item><g:id>'.$p->get_id().'</g:id></item></channel></rss>');
@@ -153,6 +158,46 @@ $v->set_stock_status('instock');
 $v->save();
 remove_filter('afw_feed_files',$custom);
 
+$simple = static function (string $name,string $price,bool $pictured = true) use ($image) {
+    $item = new WC_Product_Simple();
+    $item->set_name($name);
+    $item->set_regular_price($price);
+    if ($pictured) {
+        $item->set_image_id($image);
+    }
+    $item->save();
+    return $item;
+};
+$listed = $simple('Listed','5000');
+$hidden = $simple('Hidden','5000');
+$hidden->set_catalog_visibility('hidden');
+$hidden->save();
+$locked = $simple('Locked','5000');
+wp_update_post(['ID'=>$locked->get_id(),'post_password'=>'secret']);
+$free = $simple('Free','0');
+$bare = $simple('No image','5000',false);
+$offers = AFW\Feeds::offers([$listed->get_id(),$hidden->get_id(),$locked->get_id(),$free->get_id(),$bare->get_id(),$v->get_id()]);
+check_afw(array_keys($offers)===[$v->get_id(),$listed->get_id()] && $offers[$v->get_id()]['parent']===$parent->get_id(),'exporter rules: hidden, password, zero price and imageless products excluded');
+$v->set_stock_status('onbackorder');
+$v->save();
+update_option('xfw_settings',['include_backorder'=>false]);
+$without = AFW\Feeds::offers([$v->get_id()]);
+delete_option('xfw_settings');
+check_afw(!$without && isset(AFW\Feeds::offers([$v->get_id()])[$v->get_id()]),'backorder follows the exporter setting');
+$v->set_stock_status('instock');
+$v->save();
+$before = $wpdb->num_queries;
+$catalog = Admin::check_feed(true);
+check_afw($wpdb->num_queries-$before < 20 && in_array((string)$listed->get_id(),$catalog['google']['missing'],true)
+    && !in_array((string)$hidden->get_id(),$catalog['google']['missing'],true),'catalog check without product objects');
+$built = static fn(int $time)=>'<rss xmlns:g="http://base.google.com/ns/1.0"><channel><lastBuildDate>'.gmdate('D, d M Y H:i:s',$time).' +0000</lastBuildDate><item><g:id>'.$p->get_id().'</g:id></item></channel></rss>';
+file_put_contents($dir.'/google.xml',$built(time()-3600));
+$recent = Admin::check_feed()['google'];
+file_put_contents($dir.'/google.xml',$built(time()+3600));
+$stale = Admin::check_feed()['google'];
+check_afw($recent['changed']===[(string)$v->get_id()] && !$recent['missing'] && $stale['missing']===[(string)$v->get_id()]
+    && str_contains(get_option('afw_check')['google'],'1 hiányzó ID. '.$v->get_id()),'products changed after the feed build are not reported missing');
+
 $s['mode']='live';
 $s['mp']=$s['capi']=$s['matching']=$s['meta_gross']=true;
 update_option('afw_settings',$s,false);
@@ -162,6 +207,7 @@ $_COOKIE['afw_utm_campaign']='A|B/C (D)+,';
 $_COOKIE['afw_utm_time']=(string)(time()*1000);
 $_COOKIE['afw_fbtime']=(string)((time()-60)*1000);
 $_COOKIE['afw_fbclid']=str_repeat('f',370);
+unset($_COOKIE['afw_gclid']);
 $requests=[];
 $o=$make();
 $o->set_billing_first_name('Test');
@@ -185,6 +231,69 @@ check_afw($user['ph'][0]===hash('sha256','36301234567') && $user['fn'][0]===hash
 $r=Storefront::receipt($o,AFW\consent());
 check_afw($r['metaValue']==43600 && $r['adsValue']==41000 && $meta['custom_data']['value']==43600 && $r['data']['value']==41000,'gross Meta value matches CAPI, GA and Ads stay net');
 check_afw(Queue::states([$o->get_id()])[$o->get_id()]['ga_purchase']==='sent','batched report');
+$_COOKIE['afw_gclid']='SyntheticClick';
+$requests=[];
+$o=$make();
+$o->update_status('processing');
+Queue::drain();
+check_afw(count($requests[0]['events'])===1 && $requests[0]['events'][0]['name']==='purchase','auto-tagged click keeps its session attribution');
+unset($_COOKIE['afw_gclid']);
+$lock = static fn($query)=>str_starts_with($query,'SELECT GET_LOCK') ? 'SELECT NULL' : $query;
+add_filter('query',$lock);
+$r=Storefront::receipt($o,AFW\consent());
+$again=Storefront::receipt($o,AFW\consent());
+remove_filter('query',$lock);
+check_afw(isset($r['meta'],$r['ads']) && !$again,'receipt without lock support claims once');
+
+$o=wc_create_order();
+$o->add_product($p,1,['total'=>100000,'subtotal'=>100000]);
+foreach ($o->get_items() as $line) {
+    $line->set_taxes(['total'=>[1=>27000],'subtotal'=>[1=>27000]]);
+}
+$ship=new WC_Order_Item_Shipping();
+$ship->set_total(2600);
+$o->add_item($ship);
+$o->set_cart_tax(27000);
+$o->set_total(129600);
+$o->save();
+$net=Events::order($o);
+$value=static function (array $ctx) use ($o,$net) {
+    $o->update_meta_data('_afw_context',$ctx);
+    $o->save_meta_data();
+    return [Events::conversion_value($o,$net,'ads'),Events::conversion_value($o,$net,'meta')];
+};
+check_afw($value(['ads_value'=>'items','meta_value'=>'total'])===[127000.0,129600.0] && $value([])===[100000.0,100000.0]
+    && $value(['meta_gross'=>true])[1]===129600.0,'items, total and net value bases, 1.0.1 gross flag');
+update_option('afw_settings',['mode'=>'test','ads_gross'=>true],false);
+$legacy=AFW\settings();
+update_option('afw_settings',$s,false);
+check_afw($legacy['ads_value']==='total' && $legacy['meta_value']==='net' && !isset($legacy['ads_gross']),'1.0.1 gross switch migrates');
+check_afw(in_array('afw_purge_page_cache',apply_filters('cloudflare_purge_everything_actions',[]),true),'Cloudflare plugin purges with the page cache');
+$purged=0;
+$listener=static function () use (&$purged) { ++$purged; };
+check_afw(Admin::apply_frontend(['mode'=>'live'],['mode'=>'live','mp'=>true,'ads_value'=>'items'])==='unchanged'
+    && Admin::apply_frontend(['mode'=>'test'],['mode'=>'live'])==='manual','purge only when cached HTML changes');
+add_action('afw_purge_page_cache',$listener);
+check_afw(Admin::apply_frontend(['ga'=>'G-A1234'],['ga'=>'G-B1234'])==='cdn' && $purged===1,'CDN purge on a frontend change');
+remove_action('afw_purge_page_cache',$listener);
+$wpdb->insert($table,['order_id'=>999999,'channel'=>'ga','kind'=>'purchase','source_id'=>0,'mode'=>AFW\settings()['mode'],
+    'destination'=>'G-TEST123456','state'=>'pending','attempts'=>0,'due'=>time(),'created'=>time()]);
+$failures = [
+    'action_scheduler_unexpected_shutdown'=>['type'=>E_ERROR,'message'=>'Allowed memory size exhausted','file'=>__FILE__,'line'=>1],
+    'action_scheduler_failed_action'=>300,
+];
+foreach ($failures as $hook=>$detail) {
+    as_unschedule_all_actions('afw_drain',[],'afw');
+    $lost=as_schedule_single_action(time()+7200,'afw_drain',[],'afw');
+    ActionScheduler::store()->mark_failure($lost);
+    check_afw(!as_has_scheduled_action('afw_drain',[],'afw'),'lost worker setup '.$hook);
+    do_action($hook,$lost,$detail);
+    check_afw(as_has_scheduled_action('afw_drain',[],'afw'),'worker rescheduled after '.$hook);
+}
+as_unschedule_all_actions('afw_drain',[],'afw');
+Queue::cleanup();
+check_afw(as_has_scheduled_action('afw_drain',[],'afw'),'daily cleanup reschedules open work');
+$wpdb->delete($table,['order_id'=>999999]);
 unset($_COOKIE['afw_utm_time']);
 $_COOKIE['cookieyes-consent']='consent:yes,action:yes,analytics:yes,advertisement:no';
 $_COOKIE['_ga_TEST123456']='GS1.1.9876.2';

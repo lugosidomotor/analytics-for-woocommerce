@@ -90,9 +90,21 @@ final class Events {
         return $data;
     }
 
+    // The basis is fixed at checkout. Orders captured by 1.0.1 carry a gross flag instead.
     public static function conversion_value(\WC_Order $order,array $data,string $channel): float {
         $ctx = $order->get_meta('_afw_context');
-        return !empty($ctx[$channel.'_gross']) ? (float)$order->get_total() : (float)$data['value'];
+        $basis = $ctx[$channel.'_value'] ?? (!empty($ctx[$channel.'_gross']) ? 'total' : 'net');
+        if ($basis === 'total') {
+            return (float)$order->get_total();
+        }
+        if ($basis === 'items') {
+            $gross = 0;
+            foreach ($order->get_items() as $line) {
+                $gross += (float)$line->get_total() + (float)$line->get_total_tax();
+            }
+            return round($gross,wc_get_price_decimals());
+        }
+        return (float)$data['value'];
     }
 
     // Woo stores manual amount-only credits as a gross payment with no tax breakdown.

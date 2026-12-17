@@ -6,7 +6,7 @@ Tested up to: 7.2
 Requires PHP: 8.1
 WC requires at least: 8.5
 WC tested up to: 11.3
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -34,6 +34,13 @@ Google terms and privacy https://marketingplatform.google.com/about/analytics/te
 Meta terms and privacy https://www.facebook.com/legal/technology_terms and https://www.facebook.com/privacy/policy/
 
 == Changelog ==
+
+= 1.0.2 =
+* Ads and Meta value can be gross merchandise without shipping, keeping continuity with gross tracking.
+* Frontend setting changes purge WP Rocket and, through the official Cloudflare plugin, the CDN. Server-only changes no longer purge.
+* Feed check reads a single query and mirrors the exporter rules, stock settings and build time.
+* Site search terms, srsltid and Google Ads gad parameters reach GA. Auto-tagged sessions keep their click attribution.
+* Delivery restarts after fatal errors and timeouts. Receipts work without database lock support.
 
 = 1.0.1 =
 * Campaign attribution, delayed payments, variable product lists, proportional refunds, on-demand delivery and expanded feed diagnostics.
