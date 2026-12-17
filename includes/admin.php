@@ -29,6 +29,7 @@ final class Admin {
             'merchant'=>['Merchant Center azonosító','Csak több Merchant Center-fiók esetén','/^[0-9]{3,20}$/D'],
             'feed_country'=>['Feed országa','Alapból a bolt országa, például HU','/^[A-Z]{2}$/D'],
             'feed_language'=>['Feed nyelve','Alapból a webhely nyelve, például HU','/^[A-Z]{2}$/D'],
+            'feed_label'=>['Merchant Center feedcímke (GA4-hez)','Alapból a feed országa','/^[A-Z0-9_-]{1,20}$/D'],
         ];
     }
 
@@ -45,7 +46,7 @@ final class Admin {
     }
 
     private static function values(): array {
-        return ['ads_value'=>'Google Ads közvetlen vásárlás értéke','meta_value'=>'Meta vásárlás értéke'];
+        return ['ga_value'=>'GA4 vásárlás és visszatérítés értéke','ads_value'=>'Google Ads közvetlen vásárlás értéke','meta_value'=>'Meta vásárlás értéke'];
     }
 
     // Only these settings reach the cached HTML through window.afwConfig.
@@ -75,7 +76,7 @@ final class Admin {
             $new = ['mode'=>$mode];
             foreach (self::fields() as $key=>[$label,,$pattern]) {
                 $v = trim(sanitize_text_field(wp_unslash($_POST[$key] ?? '')));
-                if (in_array($key,['feed_country','feed_language'],true)) {
+                if (in_array($key,['feed_country','feed_language','feed_label'],true)) {
                     $v = strtoupper($v);
                 }
                 if ($v !== '' && !preg_match($pattern,$v)) {
@@ -128,12 +129,16 @@ final class Admin {
         if ($done === 'unchanged') {
             return 'A módosítás nem érinti a gyorsítótárazott oldalakat.';
         }
-        $parts = array_intersect_key(['rocket'=>'WP Rocket','cdn'=>'CDN (például Cloudflare APO)'],array_flip(explode(',',$done)));
+        $steps = array_flip(explode(',',$done));
+        $parts = array_intersect_key(['rocket'=>'WP Rocket','cdn'=>'CDN-ürítés kérése (Cloudflare-bővítmény vagy saját afw_purge_page_cache művelet)'],$steps);
+        $idle = isset($steps['cloudflare-idle'])
+            ? ' A Cloudflare-bővítmény nem ürít, mert az APO és a bővítmény saját gyorsítótára ki van kapcsolva, vagy nincs API-kulcs. Ha a HTML a CDN-en is tárolódik, ürítsd kézzel.'
+            : '';
         if (!$parts) {
-            return 'Nem található automatikus gyorsítótár-ürítés. Ürítsd kézzel a lap- és CDN-gyorsítótárat, mert a régi oldalak a korábbi beállítást hordozzák.';
+            return ($idle ?: 'Nem található automatikus gyorsítótár-ürítés.').' A régi oldalak a korábbi beállítást hordozzák, ezért ürítsd a lap- és CDN-gyorsítótárat.';
         }
-        $text = 'Gyorsítótár-ürítés elindítva · '.implode(', ',$parts).'.';
-        return isset($parts['cdn']) ? $text : $text.' A CDN-gyorsítótárat ürítsd kézzel, ha a HTML-t ott is tárolod.';
+        $text = 'Gyorsítótár-ürítés elindítva · '.implode(', ',$parts).'.'.$idle;
+        return isset($parts['cdn']) || $idle ? $text : $text.' A CDN-gyorsítótárat ürítsd kézzel, ha a HTML-t ott is tárolod.';
     }
 
     public static function check_feed(bool $catalog = false): array {
@@ -286,7 +291,7 @@ final class Admin {
         <option value="<?php echo esc_attr($basis); ?>" <?php selected($s[$key],$basis); ?>><?php echo esc_html($title); ?></option>
         <?php endforeach; ?></select></label>
         <?php endforeach; ?>
-        <p>A GA4 mindig a nettó termékértéket kapja. A választott érték a rendeléskor rögzül. Ha a korábbi mérés bruttó, szállítás nélküli értéket küldött, a „Bruttó termékérték” tartja meg a folytonosságot.</p>
+        <p>A választott érték a rendeléskor rögzül. A GA4-visszatérítések és -lemondások a vásárlás értékalapját követik, a GA4-ből importált Ads-konverzió pedig a GA4 értékét kapja. Ha a korábbi mérés bruttó, szállítás nélküli értéket küldött, a „Bruttó termékérték” tartja meg a folytonosságot. A kosáradatok tételárai a Google előírása szerint bruttó érték mellett is adó nélküliek.</p>
         <p><?php echo esc_html('GA4 kulcs '.(secret('ga')?'beállítva':'hiányzik').' · Meta token '.(secret('meta')?'beállítva':'hiányzik')); ?></p>
         <button class="button button-primary">Beállítások mentése</button>
         </section></form>

@@ -250,6 +250,8 @@ final class Queue {
         $ctx = $order->get_meta('_afw_context');
         $headers = ['Content-Type'=>'application/json'];
         if ($channel === 'ga') {
+            // Purchases and credits share the order's GA4 value basis, so net revenue stays consistent.
+            $data = Events::for_ga($order,$data,!$purchase);
             $url = 'https://www.google-analytics.com/mp/collect?measurement_id='.rawurlencode($row->destination).'&api_secret='.rawurlencode(secret('ga'));
             if ($purchase && !empty($ctx['sid'])) {
                 $data['session_id'] = $ctx['sid'];

@@ -6,7 +6,7 @@ defined('ABSPATH') || exit;
 function settings(): array {
     $s = (array) get_option('afw_settings', []);
     // 1.0.1 stored a gross switch per channel. Read it as the full order total.
-    foreach (['ads','meta'] as $channel) {
+    foreach (['ga','ads','meta'] as $channel) {
         if (!isset($s[$channel.'_value'])) {
             $s[$channel.'_value'] = !empty($s[$channel.'_gross']) ? 'total' : 'net';
         }
@@ -14,28 +14,32 @@ function settings(): array {
     }
     return $s + [
         'mode'=>'test', 'ga'=>'', 'pixel'=>'', 'ads'=>'', 'label'=>'',
-        'merchant'=>'', 'feed_country'=>'', 'feed_language'=>'',
+        'merchant'=>'', 'feed_country'=>'', 'feed_language'=>'', 'feed_label'=>'',
         'mp'=>false, 'capi'=>false, 'enhanced'=>false, 'hold'=>false, 'profit'=>false,
         'matching'=>false, 'purge'=>false,
     ];
 }
 
 // Merchant Center target for conversions with cart data. Item IDs already match the feed.
-function feed_target(): array {
+// aw_feed_label is documented for GA4-sourced conversions only; Merchant Center Next labels
+// may differ from the country code, so it has its own setting.
+function feed_target(bool $label = false): array {
     $s = settings();
-    $country = $s['feed_country'] ?: (function_exists('WC') && WC()->countries ? WC()->countries->get_base_country() : '');
-    $language = $s['feed_language'] ?: strtoupper(substr((string) get_locale(),0,2));
-    $target = ['aw_feed_country'=>strtoupper($country),'aw_feed_language'=>strtoupper($language)];
+    $country = strtoupper($s['feed_country'] ?: (function_exists('WC') && WC()->countries ? WC()->countries->get_base_country() : ''));
+    $target = ['aw_feed_country'=>$country,'aw_feed_language'=>strtoupper($s['feed_language'] ?: substr((string) get_locale(),0,2))];
     if ($s['merchant'] !== '') {
         $target = ['aw_merchant_id'=>(int)$s['merchant']] + $target;
     }
-    return array_filter($target);
+    if ($label) {
+        $target['aw_feed_label'] = $s['feed_label'] ?: $country;
+    }
+    return array_filter((array) apply_filters('afw_feed_target',$target,$label));
 }
 
 // Purchase value sent to direct Google Ads conversions and Meta.
 function value_bases(): array {
     return [
-        'net'=>'Nettó termékérték kedvezményekkel (alapértelmezett, egyezik a GA4-gyel)',
+        'net'=>'Nettó termékérték kedvezményekkel (alapértelmezett)',
         'items'=>'Bruttó termékérték kedvezményekkel, szállítás és díjak nélkül',
         'total'=>'Bruttó végösszeg szállítással és díjakkal',
     ];
@@ -49,6 +53,17 @@ add_filter('cloudflare_purge_everything_actions', static function ($actions) {
     return $actions;
 });
 
+// Mirrors the Cloudflare plugin: it only purges with credentials and APO or its page cache enabled.
+function cloudflare_purges(): bool {
+    $on = static function (string $option): bool {
+        $setting = get_option($option);
+        $value = is_array($setting) ? ($setting['value'] ?? null) : null;
+        return $value !== null && $value !== false && $value !== 'off';
+    };
+    $key = (defined('CLOUDFLARE_API_KEY') && CLOUDFLARE_API_KEY !== '') || (string) get_option('cloudflare_api_key','') !== '';
+    return $key && ($on('automatic_platform_optimization') || $on('plugin_specific_cache'));
+}
+
 // Cached HTML carries window.afwConfig, so a frontend change needs fresh pages everywhere.
 function purge_page_cache(): array {
     $done = [];
@@ -58,7 +73,7 @@ function purge_page_cache(): array {
     }
     if (has_action('afw_purge_page_cache')) {
         do_action('afw_purge_page_cache');
-        $done[] = 'cdn';
+        $done[] = class_exists('\\CF\\WordPress\\Hooks') && !cloudflare_purges() ? 'cloudflare-idle' : 'cdn';
     }
     return $done;
 }

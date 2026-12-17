@@ -82,6 +82,18 @@ test('purchase uses distinct Ads conversion and Meta identity',async()=>{
   assert.equal(t.commands().find(a=>a[1]==='user_data')[2].address.postal_code,'1051');
   assert.ok(!JSON.stringify(t.commands()).includes('local-only'));
 });
+test('GA4 purchase can carry gross values while Meta keeps net item prices',async()=>{
+  const gross={purchase:{...receipt.purchase,data:{...basket,value:316230,items:[{...item,price:316230}],transaction_id:'1'},
+    metaItems:[item],metaValue:249000}};
+  const t=setup({page:'receipt',label:'checkout'},both,gross);
+  await new Promise(setImmediate);
+  const ga=t.commands().find(a=>a[1]==='purchase'&&a[2].send_to==='G-TEST123456')[2];
+  const meta=t.calls.find(a=>a[2]==='Purchase')[3];
+  assert.equal(ga.value,316230);
+  assert.equal(ga.items[0].price,316230);
+  assert.equal(meta.value,249000);
+  assert.equal(meta.contents[0].item_price,249000);
+});
 test('Ads purchase without cart data or customer history stays a plain conversion',async()=>{
   const plain={purchase:{...receipt.purchase,adsCart:[],newCustomer:undefined,userData:undefined}};
   const t=setup({page:'receipt',label:'checkout',feed:{aw_feed_country:'HU'}},both,plain);

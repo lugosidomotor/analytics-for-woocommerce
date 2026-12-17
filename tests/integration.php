@@ -336,6 +336,92 @@ $phoneOnly->set_billing_phone('+36 30 123 4567');
 check_afw(Orders::google_user_data($person)===['sha256_email_address'=>hash('sha256','jodo@googlemail.com'),
     'address'=>['sha256_first_name'=>hash('sha256','éva'),'sha256_last_name'=>hash('sha256','kovács-nagy'),'postal_code'=>'1051','country'=>'HU'],
     'sha256_phone_number'=>hash('sha256','+36301234567')] && Orders::google_user_data($phoneOnly)===[],'Google enhanced conversion normalization');
+$dialed = static function (string $phone,string $country) {
+    $order = wc_create_order();
+    $order->set_billing_email('dial@example.com');
+    $order->set_billing_phone($phone);
+    $order->set_billing_country($country);
+    return Orders::google_user_data($order)['sha256_phone_number'] ?? '';
+};
+check_afw($dialed('(0036) 30 123 4567','HU')===hash('sha256','+36301234567') && $dialed('809-555-1234','DO')===hash('sha256','+18095551234')
+    && $dialed('829 555 1234','DO')===hash('sha256','+18295551234') && $dialed('555 1234','JM')===hash('sha256','+18765551234')
+    && $dialed('01534 123456','JE')===hash('sha256','+441534123456') && $dialed('06 30 123 4567','HU')===hash('sha256','+36301234567'),
+    'international prefix in parentheses and calling codes that include an area code');
+$held = wc_create_order();
+$held->set_billing_email('held.'.$tag.'@example.com');
+$held->add_product($p,1);
+$held->save();
+$held->update_status('on-hold');
+$next = wc_create_order();
+$next->set_billing_email('held.'.$tag.'@example.com');
+$next->save();
+$withoutHold = Orders::new_customer($next);
+update_option('afw_settings',['hold'=>true]+$s,false);
+$withHold = Orders::new_customer($next);
+update_option('afw_settings',$s,false);
+check_afw($withoutHold===true && $withHold===false,'on-hold history counts when on-hold counts as a purchase');
+$split = wc_create_order();
+$split->add_product($p,3,['subtotal'=>10000,'total'=>10000]);
+$split->save();
+$decimals = get_option('woocommerce_price_num_decimals');
+update_option('woocommerce_price_num_decimals','0');
+$unit = Events::cart_data($split)['items'][0]['price'];
+update_option('woocommerce_price_num_decimals',$decimals);
+check_afw($unit==3333.33,'cart data unit price keeps cents with whole-forint prices');
+add_post_meta($listed->get_id(),'_price','0');
+$pdf = wp_insert_attachment(['post_title'=>'Spec','post_mime_type'=>'application/pdf','post_status'=>'inherit'],'spec.pdf');
+$doc = $simple('Document image','5000',false);
+$doc->set_image_id($pdf);
+$doc->save();
+$checked = AFW\Feeds::offers([$listed->get_id(),$doc->get_id()]);
+check_afw(isset($checked[$listed->get_id()]) && !isset($checked[$doc->get_id()]),'first meta row wins and only image attachments count');
+update_option('afw_settings',['feed_label'=>'HU_BUTOR']+$s,false);
+$labelled = Events::order($fresh);
+$adsTarget = AFW\feed_target();
+update_option('afw_settings',$s,false);
+check_afw($labelled['aw_feed_label']==='HU_BUTOR' && !isset($adsTarget['aw_feed_label']),'Merchant Center feed label for GA4 only');
+
+$taxed = wc_create_order();
+$taxed->add_product($p,1,['total'=>100000,'subtotal'=>100000]);
+foreach ($taxed->get_items() as $line) {
+    $line->set_taxes(['total'=>[1=>27000],'subtotal'=>[1=>27000]]);
+}
+$ship = new WC_Order_Item_Shipping();
+$ship->set_total(2600);
+$taxed->add_item($ship);
+$taxed->set_cart_tax(27000);
+$taxed->set_shipping_total(2600);
+$taxed->set_total(129600);
+$taxed->save();
+$basis = static function (string $value) use ($taxed) {
+    $order = wc_get_order($taxed->get_id());
+    $order->update_meta_data('_afw_context',['ga_value'=>$value]);
+    $order->save_meta_data();
+    return wc_get_order($taxed->get_id());
+};
+$gross = Events::for_ga($basis('items'),Events::order($taxed));
+$credit = wc_create_refund(['order_id'=>$taxed->get_id(),'amount'=>12960,'refund_payment'=>false]);
+$itemsCredit = Events::for_ga($basis('items'),Events::order(wc_get_order($taxed->get_id()),$credit),true);
+$totalCredit = Events::for_ga($basis('total'),Events::order(wc_get_order($taxed->get_id()),$credit),true);
+check_afw($gross['value']==127000 && $gross['items'][0]['price']==127000 && $gross['tax']==27000 && $itemsCredit['value']==12700
+    && $totalCredit['value']==12960 && Events::for_ga($basis('net'),Events::order($taxed))['value']==100000,'GA4 value bases for purchases and credits');
+$s['ga_value']='total';
+update_option('afw_settings',$s,false);
+$requests=[];
+$o=$make();
+$o->update_status('processing');
+Queue::drain();
+$events = array_merge(...array_map(static fn($r)=>$r['events'] ?? [],$requests));
+$bought = array_values(array_filter($events,static fn($e)=>$e['name']==='purchase'))[0]['params'];
+wc_create_refund(['order_id'=>$o->get_id(),'amount'=>1200,'refund_payment'=>false]);
+Queue::drain();
+$events = array_merge(...array_map(static fn($r)=>$r['events'] ?? [],$requests));
+$returned = array_values(array_filter($events,static fn($e)=>$e['name']==='refund'))[0]['params'];
+$r = Storefront::receipt($o,AFW\consent());
+$s['ga_value']='net';
+update_option('afw_settings',$s,false);
+check_afw($bought['value']==43600 && $bought['items'][0]['price']==19000 && $returned['value']==1200
+    && $r['data']['value']==43600 && $r['metaItems'][0]['price']==19000,'GA4 total basis through Measurement Protocol and the receipt');
 check_afw(in_array('afw_purge_page_cache',apply_filters('cloudflare_purge_everything_actions',[]),true),'Cloudflare plugin purges with the page cache');
 $purged=0;
 $listener=static function () use (&$purged) { ++$purged; };
@@ -442,6 +528,21 @@ $wpdb->query("UPDATE $table SET created=1 WHERE order_id=$id");
 Queue::cleanup();
 Orders::changed($id);
 check_afw(!Queue::exists($id,'ga','purchase') && !wc_get_order($id)->get_meta('_afw_context'),'retention cannot rearm old purchase');
+
+// Last: the stub Cloudflare plugin class stays loaded for the rest of the process.
+if (!class_exists('\CF\WordPress\Hooks')) {
+    eval('namespace CF\WordPress; class Hooks {}');
+}
+$noop = static function () {};
+add_action('afw_purge_page_cache',$noop);
+$idle = AFW\purge_page_cache();
+update_option('cloudflare_api_key','test-only');
+update_option('automatic_platform_optimization',['id'=>'automatic_platform_optimization','value'=>true]);
+$working = AFW\purge_page_cache();
+delete_option('cloudflare_api_key');
+delete_option('automatic_platform_optimization');
+remove_action('afw_purge_page_cache',$noop);
+check_afw($idle===['cloudflare-idle'] && $working===['cdn'],'Cloudflare purge reported only when the plugin purges');
 
 $s['mode']='test';
 $s['mp']=$s['capi']=false;

@@ -233,11 +233,16 @@ final class Storefront {
             }
         }
         if ($result) {
-            $result['data'] = Events::order($order);
+            $net = Events::order($order);
             foreach (['meta','ads'] as $channel) {
                 if (!empty($result[$channel])) {
-                    $result[$channel.'Value'] = Events::conversion_value($order,$result['data'],$channel);
+                    $result[$channel.'Value'] = Events::conversion_value($order,$net,$channel);
                 }
+            }
+            // The shared event data follows the GA4 basis. Meta keeps the net item prices CAPI sends.
+            $result['data'] = Events::for_ga($order,$net);
+            if (!empty($result['meta']) && $result['data'] !== $net) {
+                $result['metaItems'] = $net['items'];
             }
             if (!empty($result['ads'])) {
                 $result['adsCart'] = Events::cart_data($order);

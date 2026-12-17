@@ -114,7 +114,7 @@
   }
   const names = {page_view:'PageView',view_item:'ViewContent',add_to_cart:'AddToCart',
     begin_checkout:'InitiateCheckout',add_payment_info:'AddPaymentInfo',purchase:'Purchase'};
-  function emit(name, data = {}, scope = live, unique = '', eventId = '', adsItems = data.items, metaValue = data.value) {
+  function emit(name, data = {}, scope = live, unique = '', eventId = '', adsItems = data.items, metaValue = data.value, metaItems = data.items) {
     const use = (channel) => {
       if (!unique) return true;
       const key = channel+':'+name+':'+unique;
@@ -127,7 +127,7 @@
       tag('event',name,{...data,send_to:c.ga});
     }
     if (!live.marketing || !scope.marketing) return;
-    const items = data.items || [];
+    const items = metaItems || [];
     if (!data.group && c.ads && name !== 'purchase' && ['view_item','view_item_list','add_to_cart'].includes(name) && adsItems?.length && use('ads')) {
       const fields = {send_to:c.ads,items:adsItems.map(i=>({id:i.item_id,google_business_vertical:'retail'}))};
       if (data.value != null) Object.assign(fields,{value:data.value,currency:data.currency});
@@ -152,7 +152,7 @@
   }
   function purchase(p) {
     if (!p?.data) return;
-    emit('purchase',p.data,{analytics:!!p.ga,marketing:!!p.meta},'order',p.eventId,undefined,p.metaValue);
+    emit('purchase',p.data,{analytics:!!p.ga,marketing:!!p.meta},'order',p.eventId,undefined,p.metaValue,p.metaItems);
     if (live.marketing && c.ads && p.ads && c.label) {
       // Google Ads reads cart data (items, discount, feed target) and new_customer from a purchase event.
       const data = {send_to:c.ads+'/'+c.label,value:p.adsValue ?? p.data.value,currency:p.data.currency,transaction_id:p.data.transaction_id};

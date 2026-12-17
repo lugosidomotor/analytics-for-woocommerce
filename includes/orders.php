@@ -41,9 +41,9 @@ final class Orders {
             return;
         }
         $ctx = ['consent'=>$grants,'mode'=>settings()['mode'], 'time'=>time()];
-        foreach (['ads','meta'] as $channel) {
+        foreach (['ga'=>'analytics','ads'=>'marketing','meta'=>'marketing'] as $channel=>$grant) {
             $basis = settings()[$channel.'_value'];
-            $ctx[$channel.'_value'] = $grants['marketing'] && isset(value_bases()[$basis]) ? $basis : 'net';
+            $ctx[$channel.'_value'] = $grants[$grant] && isset(value_bases()[$basis]) ? $basis : 'net';
         }
         $ctx['matching'] = $grants['marketing'] && settings()['matching'];
         $ctx['new_customer'] = self::new_customer($order);
@@ -195,15 +195,25 @@ final class Orders {
         $country = strtoupper(trim($order->get_billing_country()));
         $phone = trim($order->get_billing_phone());
         $digits = preg_replace('/\D/','',$phone);
-        if ($digits && str_starts_with($phone,'00')) {
+        // "00" counts after punctuation too, e.g. "(0036) 30 …".
+        if ($digits && !str_starts_with($phone,'+') && str_starts_with($digits,'00')) {
             $digits = substr($digits,2);
         } elseif ($digits && !str_starts_with($phone,'+')) {
-            $prefix = ltrim((string) WC()->countries->get_country_calling_code($country),'+');
+            // WooCommerce lists some codes with an area code: +1809 (North America), +441534 (Jersey),
+            // +35818 (Åland). The area code belongs to the national number, so only the country code is
+            // prepended, plus the area code when a short local number omits it.
+            $code = (string) preg_replace('/\D/','',(string) WC()->countries->get_country_calling_code($country));
+            $prefix = str_starts_with($code,'1') ? '1' : (strlen($code) > 3 ? (str_starts_with($code,'44') ? '44' : substr($code,0,3)) : $code);
+            $area = (string) substr($code,strlen($prefix));
             if (!$prefix) {
                 $digits = '';
             } elseif (!str_starts_with($digits,$prefix)) {
                 $national = $country === 'HU' ? preg_replace('/^06/','',$digits) : $digits;
-                $digits = $prefix.($country === 'IT' ? $national : ltrim($national,'0'));
+                $national = $country === 'IT' ? $national : ltrim($national,'0');
+                if ($area !== '' && !str_starts_with($national,$area) && strlen($national) <= 7) {
+                    $national = $area.$national;
+                }
+                $digits = $prefix.$national;
             }
         }
         return preg_match('/^[1-9]\d{6,14}$/D',(string)$digits) ? $digits : '';
@@ -255,8 +265,10 @@ final class Orders {
             return null;
         }
         $days = max(1,(int)apply_filters('afw_new_customer_days',540));
+        // On-hold orders count as purchases when the store counts them as purchases.
+        $paid = array_merge(['processing','completed','refunded'],settings()['hold'] ? ['on-hold'] : []);
         $args = ['type'=>'shop_order','limit'=>1,'return'=>'ids','exclude'=>[$order->get_id()],
-            'status'=>['processing','completed','refunded'],'date_created'=>'>'.(time()-$days*DAY_IN_SECONDS)];
+            'status'=>$paid,'date_created'=>'>'.(time()-$days*DAY_IN_SECONDS)];
         if (is_email($email) && wc_get_orders($args+['billing_email'=>$email])) {
             return false;
         }

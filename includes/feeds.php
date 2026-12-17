@@ -34,14 +34,14 @@ final class Feeds {
         // Catalog visibility "hidden" means both exclusion terms. A product without a type term is simple.
         $hidden = static fn(string $object) => $term($object,'product_visibility',"t.slug='exclude-from-catalog'").' AND '.
             $term($object,'product_visibility',"t.slug='exclude-from-search'");
+        // get_post_meta() returns the first row by meta_id; imported stores can carry duplicates.
+        $meta = static fn(string $object,string $key) => "(SELECT meta_value FROM {$wpdb->postmeta}
+            WHERE post_id=$object AND meta_key='$key' ORDER BY meta_id LIMIT 1)";
         $rows = $wpdb->get_results("SELECT o.ID id,o.post_type type,o.post_parent parent,o.post_modified_gmt own_modified,
-                p.post_modified_gmt parent_modified,ss.meta_value stock,pr.meta_value price,ot.meta_value own_image,pt.meta_value parent_image
+                p.post_modified_gmt parent_modified,".$meta('o.ID','_stock_status').' stock,'.$meta('o.ID','_price').' price,'.
+                $meta('o.ID','_thumbnail_id').' own_image,'.$meta('o.post_parent','_thumbnail_id')." parent_image
             FROM {$wpdb->posts} o
             LEFT JOIN {$wpdb->posts} p ON p.ID=o.post_parent AND o.post_type='product_variation'
-            LEFT JOIN {$wpdb->postmeta} ss ON ss.post_id=o.ID AND ss.meta_key='_stock_status'
-            LEFT JOIN {$wpdb->postmeta} pr ON pr.post_id=o.ID AND pr.meta_key='_price'
-            LEFT JOIN {$wpdb->postmeta} ot ON ot.post_id=o.ID AND ot.meta_key='_thumbnail_id'
-            LEFT JOIN {$wpdb->postmeta} pt ON pt.post_id=o.post_parent AND pt.meta_key='_thumbnail_id' AND o.post_type='product_variation'
             WHERE o.post_status='publish'$filter AND (
                 (o.post_type='product' AND o.post_password='' AND NOT ".$term('o.ID','product_type',"t.slug<>'simple'").'
                     AND NOT ('.$hidden('o.ID').")) OR
@@ -70,7 +70,9 @@ final class Feeds {
         if ($rules['image']) {
             $found = [];
             foreach (array_chunk(array_filter(array_keys($images)),1000) as $chunk) {
-                $found += array_flip($wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_type='attachment' AND ID IN (".implode(',',$chunk).')'));
+                // The exporter takes wp_get_attachment_image_url(), which answers for any image attachment,
+                // trashed ones included, and for nothing else.
+                $found += array_flip($wpdb->get_col("SELECT ID FROM {$wpdb->posts} WHERE post_type='attachment' AND post_mime_type LIKE 'image/%' AND ID IN (".implode(',',$chunk).')'));
             }
             $offers = array_filter($offers,static fn($offer)=>isset($found[$offer['image']]));
         }

@@ -44,6 +44,8 @@ Meta terms and privacy https://www.facebook.com/legal/technology_terms and https
 * Google Ads conversions with cart data (items before discount, discount, feed country and language, optional Merchant Center ID) and new customer flag. GA4 gets customer_type and the feed target.
 * Enhanced conversions add phone, first and last name, postal code and country to the email.
 * GA4 item categories and brand follow the feed's primary category path and brand. Purchases add shipping_tier and payment_type.
+* GA4 value basis (net, gross merchandise or order total) for purchases and credits, so GA4-imported Ads conversions keep their value basis too.
+* Calling codes with area codes, '(00..)' prefixes, on-hold history, whole-forint cart prices, duplicate meta rows, image-only attachments, Merchant Center feed labels and an exact Cloudflare purge notice.
 
 = 1.0.1 =
 * Campaign attribution, delayed payments, variable product lists, proportional refunds, on-demand delivery and expanded feed diagnostics.

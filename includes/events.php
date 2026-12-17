@@ -200,11 +200,7 @@ final class Events {
         if (is_bool($ctx['new_customer'] ?? null)) {
             $details['customer_type'] = $ctx['new_customer'] ? 'new' : 'returning';
         }
-        $feed = feed_target();
-        if (isset($feed['aw_feed_country'])) {
-            $feed['aw_feed_label'] = $feed['aw_feed_country'];
-        }
-        return $details + $feed;
+        return $details + feed_target(true);
     }
 
     private static function basis(\WC_Order $order,string $channel): string {
@@ -214,8 +210,10 @@ final class Events {
 
     // Conversions with cart data: unit price before order-level discounts, excluding tax and shipping,
     // and the whole discount separately, so price × quantity − discount equals the net merchandise value.
+    // Google's spec asks for tax-free prices even when the conversion value is gross, so with a gross
+    // Ads value the cart revenue stays net by design. Unit prices keep cents to avoid drift on HUF.
     public static function cart_data(\WC_Order $order): array {
-        $decimals = wc_get_price_decimals();
+        $precision = max(2,wc_get_price_decimals());
         $items = [];
         $discount = 0;
         foreach ($order->get_items() as $line) {
@@ -225,25 +223,57 @@ final class Events {
             }
             $subtotal = (float)$line->get_subtotal();
             $discount += max(0,$subtotal-(float)$line->get_total());
-            $items[] = ['id'=>(string)($line->get_variation_id() ?: $line->get_product_id()),'quantity'=>$qty,'price'=>round($subtotal/$qty,$decimals)];
+            $items[] = ['id'=>(string)($line->get_variation_id() ?: $line->get_product_id()),'quantity'=>$qty,'price'=>round($subtotal/$qty,$precision)];
         }
-        return $items ? ['items'=>$items,'discount'=>round($discount,$decimals)] : [];
+        return $items ? ['items'=>$items,'discount'=>round($discount,$precision)] : [];
+    }
+
+    // Gross over net merchandise of the whole order. Credits and GA4 item prices are scaled with it,
+    // which is exact for a single VAT rate and proportional for mixed rates.
+    private static function gross_ratio(\WC_Order $order): float {
+        $net = $gross = 0;
+        foreach ($order->get_items() as $line) {
+            $net += (float)$line->get_total();
+            $gross += (float)$line->get_total() + (float)$line->get_total_tax();
+        }
+        return $net > 0 ? $gross/$net : 1.0;
+    }
+
+    // A purchase or credit on a value basis. "total" is the order total for a purchase and every
+    // allocated component for a credit, which add up to the same amount; "items" is gross merchandise.
+    public static function basis_value(\WC_Order $order,array $data,string $basis,bool $credit = false): float {
+        $decimals = wc_get_price_decimals();
+        if ($basis === 'total') {
+            return $credit ? round((float)$data['value']+(float)($data['tax'] ?? 0)+(float)($data['shipping'] ?? 0)+(float)($data['fee_value'] ?? 0),$decimals)
+                : (float)$order->get_total();
+        }
+        if ($basis === 'items') {
+            return round((float)$data['value']*self::gross_ratio($order),$decimals);
+        }
+        return (float)$data['value'];
     }
 
     // The basis is fixed at checkout. Orders captured by 1.0.1 carry a gross flag instead.
     public static function conversion_value(\WC_Order $order,array $data,string $channel): float {
-        $basis = self::basis($order,$channel);
-        if ($basis === 'total') {
-            return (float)$order->get_total();
+        return self::basis_value($order,$data,self::basis($order,$channel));
+    }
+
+    // GA4 purchase or credit on the order's GA4 basis. Item prices follow the same ratio, so item
+    // revenue stays consistent with purchase revenue; tax and shipping remain separate fields.
+    public static function for_ga(\WC_Order $order,array $data,bool $credit = false): array {
+        $basis = self::basis($order,'ga');
+        if ($basis === 'net' || !isset($data['value'])) {
+            return $data;
         }
-        if ($basis === 'items') {
-            $gross = 0;
-            foreach ($order->get_items() as $line) {
-                $gross += (float)$line->get_total() + (float)$line->get_total_tax();
+        $ratio = self::gross_ratio($order);
+        $data['value'] = self::basis_value($order,$data,$basis,$credit);
+        foreach ($data['items'] ?? [] as $index=>$item) {
+            $data['items'][$index]['price'] = round($item['price']*$ratio,6);
+            if (isset($item['discount'])) {
+                $data['items'][$index]['discount'] = round($item['discount']*$ratio,6);
             }
-            return round($gross,wc_get_price_decimals());
         }
-        return (float)$data['value'];
+        return $data;
     }
 
     // Woo stores manual amount-only credits as a gross payment with no tax breakdown.
