@@ -90,7 +90,7 @@ A JS-teszthez Node 20+, az integrációhoz Docker Compose, helyi WooCommerce-kö
 node --test tests/store.test.cjs
 export WC_PATH=/absolute/path/to/woocommerce
 tests/stack.sh up
-tests/stack.sh wp plugin activate analytics-for-woocommerce
+tests/stack.sh activate
 tests/stack.sh wp eval-file wp-content/plugins/analytics-for-woocommerce/tests/integration.php
 tests/http.sh
 tests/stack.sh down
