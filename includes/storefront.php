@@ -12,6 +12,9 @@ final class Storefront {
         add_filter('woocommerce_available_variation',static function ($data,$parent,$variation) {
             if (active() && is_array($data)) {
                 $data['afw_item'] = Events::item($variation);
+                if (Funnel::enabled()) {
+                    $data['afw_view'] = Funnel::view($data['afw_item'],$parent->get_id());
+                }
             }
             return $data;
         },20,3);
@@ -91,6 +94,7 @@ final class Storefront {
             is_cart() => 'Cross-sells',
             default => 'Products',
         };
+        $config['funnel'] = Funnel::config($config);
         wp_enqueue_script('afw-store',plugins_url('assets/store.js',FILE),[],VERSION,true);
         wp_add_inline_script('afw-store','window.afwConfig='.wp_json_encode($config,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_QUOT|JSON_HEX_APOS).';','before');
     }
@@ -103,8 +107,17 @@ final class Storefront {
         $list = WC()->session->get('afw_events',[]);
         // The add-to-cart action runs after WooCommerce recalculates discounts.
         // Removal callbacks still have the original line in the removed cart.
-        $list[] = ['name'=>$event,'data'=>Events::basket([Events::cart_item($line,$qty)]),
-            'expires'=>time()+120,'consent'=>$permission,'mode'=>settings()['mode']];
+        $basket = Events::basket([Events::cart_item($line,$qty)]);
+        $entry = ['name'=>$event,'data'=>$basket,'expires'=>time()+120,'consent'=>$permission,'mode'=>settings()['mode']];
+        if ($event === 'add_to_cart' && $permission['marketing'] && Funnel::enabled()) {
+            try {
+                $entry['eventId'] = Funnel::added($basket);
+                $entry['pixel'] = destination('meta');
+            } catch (\Throwable $e) {
+                // A tracker failure must never abort a WooCommerce cart mutation.
+            }
+        }
+        $list[] = $entry;
         WC()->session->set('afw_events',array_slice($list,-25));
         wc_setcookie('afw_cart_changed','1',time()+120,is_ssl(),false);
     }
@@ -168,6 +181,9 @@ final class Storefront {
         } elseif (isset($_POST['cart'])) {
             if ($grants['analytics'] || $grants['marketing']) {
                 $result['cart'] = self::cart();
+                if ($grants['marketing'] && Funnel::enabled()) {
+                    $result['checkoutProof'] = Funnel::checkout($result['cart']);
+                }
             }
         } elseif (WC()->session) {
             $list = WC()->session->get('afw_events',[]);
@@ -175,6 +191,12 @@ final class Storefront {
             wc_setcookie('afw_cart_changed','',time()-3600,is_ssl(),false);
             foreach ($list as $event) {
                 if ($event['expires'] >= time() && $event['mode'] === settings()['mode']) {
+                    foreach (['marketing','analytics'] as $scope) {
+                        $event['consent'][$scope] = $grants[$scope] && !empty($event['consent'][$scope]);
+                    }
+                    if (isset($event['pixel']) && $event['pixel'] !== destination('meta')) {
+                        $event['consent']['marketing'] = false;
+                    }
                     $result['events'][] = $event;
                 }
             }
@@ -228,8 +250,11 @@ final class Storefront {
                 continue;
             }
             $result[$channel] = true;
-            if ($channel === 'ads' && settings()['enhanced'] && settings()['mode'] === 'live' && ($user = Orders::google_user_data($order))) {
-                $result['userData'] = $user;
+            if ($channel === 'ads' && settings()['enhanced'] && settings()['mode'] === 'live') {
+                $details = settings()['enhanced_details'] && !empty($order->get_meta('_afw_context')['enhanced_details']);
+                if ($user = Orders::google_user_data($order,$details)) {
+                    $result['userData'] = $user;
+                }
             }
         }
         if ($result) {
@@ -239,11 +264,7 @@ final class Storefront {
                     $result[$channel.'Value'] = Events::conversion_value($order,$net,$channel);
                 }
             }
-            // The shared event data follows the GA4 basis. Meta keeps the net item prices CAPI sends.
-            $result['data'] = Events::for_ga($order,$net);
-            if (!empty($result['meta']) && $result['data'] !== $net) {
-                $result['metaItems'] = $net['items'];
-            }
+            $result['data'] = $net;
             if (!empty($result['ads'])) {
                 $result['adsCart'] = Events::cart_data($order);
                 $known = $order->get_meta('_afw_context')['new_customer'] ?? null;

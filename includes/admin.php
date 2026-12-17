@@ -37,7 +37,9 @@ final class Admin {
         return [
             'mp'=>'GA4 vásárlások és visszatérítések küldése a szerverről (AFW_GA_SECRET)',
             'capi'=>'Meta Conversions API a böngészős vásárlás mellett (AFW_META_TOKEN)',
-            'enhanced'=>'Google Ads Enhanced Conversions: e-mail, telefonszám, vezeték- és keresztnév SHA-256 lenyomata, valamint irányítószám és ország',
+            'capi_funnel'=>'A vásárlás előtti öt Meta-eseményt is küldje el szerverről (CAPI és marketingengedély szükséges)',
+            'enhanced'=>'Google Ads Enhanced Conversions a normalizált e-mail SHA-256 lenyomatával',
+            'enhanced_details'=>'Google Ads kiegészítő adatok az e-mail mellett (név és telefon SHA-256 lenyomata, irányítószám és ország eredeti formában)',
             'hold'=>'A fizetésre váró „on-hold” rendeléseket is tekintse vásárlásnak',
             'matching'=>'Meta CAPI bővített egyeztetés a telefon, név, település, irányítószám, ország és ügyfélazonosító SHA-256 lenyomatával',
             'purge'=>'A bővítmény törlésekor a beállítások, mérési napló és rendelési mérési adatok végleges törlése',
@@ -46,11 +48,11 @@ final class Admin {
     }
 
     private static function values(): array {
-        return ['ga_value'=>'GA4 vásárlás és visszatérítés értéke','ads_value'=>'Google Ads közvetlen vásárlás értéke','meta_value'=>'Meta vásárlás értéke'];
+        return ['ga_value'=>'GA4 kiegészítő bruttó riportmező','ads_value'=>'Google Ads közvetlen vásárlás értéke','meta_value'=>'Meta vásárlás értéke'];
     }
 
     // Only these settings reach the cached HTML through window.afwConfig.
-    private const FRONTEND = ['mode','ga','pixel','ads','label','enhanced','merchant','feed_country','feed_language'];
+    private const FRONTEND = ['mode','ga','pixel','ads','label','enhanced','capi','capi_funnel','merchant','feed_country','feed_language'];
 
     public static function save(): void {
         if (!current_user_can('manage_options')) {
@@ -94,7 +96,19 @@ final class Admin {
                 }
                 $new[$key] = $basis;
             }
+            if ($new['enhanced_details'] && !$new['enhanced']) {
+                wp_die('A kiegészítő Ads-adatokhoz engedélyezd a Google Ads Enhanced Conversions funkciót is.');
+            }
+            if ($new['capi_funnel'] && (!$new['capi'] || !$new['pixel'])) {
+                wp_die('A további Meta-eseményekhez Pixel azonosító és bekapcsolt Meta Conversions API szükséges.');
+            }
             if ($mode === 'live') {
+                if ($new['enhanced_details'] && !$new['enhanced']) {
+                wp_die('A kiegészítő Ads-adatokhoz engedélyezd a Google Ads Enhanced Conversions funkciót is.');
+            }
+            if ($new['capi_funnel'] && !function_exists('sodium_crypto_secretbox')) {
+                    wp_die('A Meta-események átmeneti tárolásához a PHP Sodium bővítmény szükséges.');
+                }
                 if (!$new['ga'] && !$new['pixel'] && !$new['ads']) {
                     wp_die('Éles méréshez legalább egy célazonosító kell.');
                 }
@@ -287,11 +301,15 @@ final class Admin {
         <?php endforeach; ?>
         <?php foreach (self::values() as $key=>$label) : ?>
         <label><?php echo esc_html($label); ?> <select name="<?php echo esc_attr($key); ?>">
-        <?php foreach (value_bases() as $basis=>$title) : ?>
+        <?php foreach (value_bases() as $basis=>$title) :
+            if ($key === 'ga_value' && $basis === 'net') {
+                $title = 'Nincs (csak a szabványos nettó érték)';
+            }
+        ?>
         <option value="<?php echo esc_attr($basis); ?>" <?php selected($s[$key],$basis); ?>><?php echo esc_html($title); ?></option>
         <?php endforeach; ?></select></label>
         <?php endforeach; ?>
-        <p>A választott érték a rendeléskor rögzül. A GA4-visszatérítések és -lemondások a vásárlás értékalapját követik, a GA4-ből importált Ads-konverzió pedig a GA4 értékét kapja. Ha a korábbi mérés bruttó, szállítás nélküli értéket küldött, a „Bruttó termékérték” tartja meg a folytonosságot. A kosáradatok tételárai a Google előírása szerint bruttó érték mellett is adó nélküliek.</p>
+        <p>A GA4 és a belőle importált Ads-konverzió értéke mindig a kedvezménnyel csökkentett nettó termékérték. A választható bruttó mező külön mutató a vásárlásoknál és a jóváírásoknál. A közvetlen Ads-konverzió és a Meta értéke külön állítható. A választás a rendeléskor rögzül.</p>
         <p><?php echo esc_html('GA4 kulcs '.(secret('ga')?'beállítva':'hiányzik').' · Meta token '.(secret('meta')?'beállítva':'hiányzik')); ?></p>
         <button class="button button-primary">Beállítások mentése</button>
         </section></form>
@@ -299,6 +317,9 @@ final class Admin {
         <input type="hidden" name="action" value="afw_update">
         <?php wp_nonce_field('afw_update','_wpnonce',false); ?>
         <section><h2>Küldési sor</h2>
+        <?php if ($s['capi_funnel']) : ?>
+        <p>Vásárlás előtti Meta-események az elmúlt órában · <?php echo esc_html(MetaQueue::summary()); ?></p>
+        <?php endif; ?>
         <p>Legutóbbi feldolgozás · <?php echo esc_html($last ? wp_date('Y-m-d H:i',$last) : 'még nem futott'); ?>. Üres sor esetén nincs ütemezett küldés.</p>
         <?php if ($overdue) : ?><p><strong><?php echo (int)$overdue; ?> esemény legalább 10 perce késik. Ellenőrizd a WP-Cront és az afw_drain feladatot.</strong></p><?php endif; ?>
         <button class="button" name="wake" value="1">Függő küldések ütemezése</button>

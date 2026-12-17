@@ -45,6 +45,7 @@ final class Orders {
             $basis = settings()[$channel.'_value'];
             $ctx[$channel.'_value'] = $grants[$grant] && isset(value_bases()[$basis]) ? $basis : 'net';
         }
+        $ctx['enhanced_details'] = $grants['marketing'] && settings()['enhanced'] && settings()['enhanced_details'];
         $ctx['matching'] = $grants['marketing'] && settings()['matching'];
         $ctx['new_customer'] = self::new_customer($order);
         if ($grants['analytics']) {
@@ -156,7 +157,7 @@ final class Orders {
                 continue;
             }
             $part = Events::reversal($order,$refund->get_id());
-            foreach (['value','shipping','tax','fee_value'] as $key) {
+            foreach (Events::CREDIT_FIELDS as $key) {
                 if (isset($left[$key])) {
                     $balance = round($left[$key]-($part[$key] ?? 0),wc_get_price_decimals());
                     $left[$key] = $key === 'fee_value' ? $balance : max(0,$balance);
@@ -222,11 +223,14 @@ final class Orders {
     // Google enhanced conversions with pre-hashed values: lowercase and trimmed before SHA-256,
     // phone in E.164 with the plus sign. Postal code and country travel unhashed by design.
     // Phone alone is not allowed, and an address needs first name, last name, postal code and country.
-    public static function google_user_data(\WC_Order $order): array {
+    public static function google_user_data(\WC_Order $order,bool $details = false): array {
         $data = [];
         $email = self::email_hash($order,true);
         if ($email !== '') {
             $data['sha256_email_address'] = $email;
+        }
+        if (!$details) {
+            return $data;
         }
         $first = trim(wc_strtolower($order->get_billing_first_name()));
         $last = trim(wc_strtolower($order->get_billing_last_name()));

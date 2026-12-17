@@ -276,6 +276,29 @@ $legacy=AFW\settings();
 update_option('afw_settings',$s,false);
 check_afw($legacy['ads_value']==='total' && $legacy['meta_value']==='net' && !isset($legacy['ads_gross']),'1.0.1 gross switch migrates');
 
+// The old email switch must not grant access to new matching fields, even retroactively.
+$oldSettings=$s;
+$s['mp']=$s['capi']=false;
+foreach ([[false,false],[false,true],[true,false],[true,true]] as [$atCheckout,$atReceipt]) {
+    $s['enhanced_details']=$atCheckout;
+    update_option('afw_settings',$s,false);
+    $buyer=$make();
+    $buyer->set_billing_first_name('Test');
+    $buyer->set_billing_last_name('Shopper');
+    $buyer->set_billing_country('HU');
+    $buyer->set_billing_postcode('1051');
+    $buyer->set_billing_phone('+36 30 1234567');
+    $buyer->save();
+    $buyer->update_status('processing');
+    $s['enhanced_details']=$atReceipt;
+    update_option('afw_settings',$s,false);
+    $match=Storefront::receipt($buyer,AFW\consent())['userData'];
+    check_afw(isset($match['sha256_email_address']) && (($atCheckout && $atReceipt)
+        ? isset($match['address']['postal_code'],$match['sha256_phone_number']) : count($match)===1),
+        'Ads details require checkout and receipt opt-in '.(int)$atCheckout.'/'.(int)$atReceipt);
+}
+$s=$oldSettings;
+update_option('afw_settings',$s,false);
 $tag = uniqid();
 $term = static fn(string $name,int $parent = 0,string $taxonomy = 'product_cat')=>(int)wp_insert_term($name,$taxonomy,['parent'=>$parent])['term_id'];
 $root = $term('Bútor '.$tag);
@@ -333,15 +356,15 @@ $person->set_billing_country('HU');
 $person->set_billing_phone('06 30 123 4567');
 $phoneOnly = wc_create_order();
 $phoneOnly->set_billing_phone('+36 30 123 4567');
-check_afw(Orders::google_user_data($person)===['sha256_email_address'=>hash('sha256','jodo@googlemail.com'),
+check_afw(Orders::google_user_data($person,true)===['sha256_email_address'=>hash('sha256','jodo@googlemail.com'),
     'address'=>['sha256_first_name'=>hash('sha256','éva'),'sha256_last_name'=>hash('sha256','kovács-nagy'),'postal_code'=>'1051','country'=>'HU'],
-    'sha256_phone_number'=>hash('sha256','+36301234567')] && Orders::google_user_data($phoneOnly)===[],'Google enhanced conversion normalization');
+    'sha256_phone_number'=>hash('sha256','+36301234567')] && Orders::google_user_data($phoneOnly,true)===[],'Google enhanced conversion normalization');
 $dialed = static function (string $phone,string $country) {
     $order = wc_create_order();
     $order->set_billing_email('dial@example.com');
     $order->set_billing_phone($phone);
     $order->set_billing_country($country);
-    return Orders::google_user_data($order)['sha256_phone_number'] ?? '';
+    return Orders::google_user_data($order,true)['sha256_phone_number'] ?? '';
 };
 check_afw($dialed('(0036) 30 123 4567','HU')===hash('sha256','+36301234567') && $dialed('809-555-1234','DO')===hash('sha256','+18095551234')
     && $dialed('829 555 1234','DO')===hash('sha256','+18295551234') && $dialed('555 1234','JM')===hash('sha256','+18765551234')
@@ -399,12 +422,42 @@ $basis = static function (string $value) use ($taxed) {
     $order->save_meta_data();
     return wc_get_order($taxed->get_id());
 };
-$gross = Events::for_ga($basis('items'),Events::order($taxed));
+$gross = Events::order($basis('items'));
 $credit = wc_create_refund(['order_id'=>$taxed->get_id(),'amount'=>12960,'refund_payment'=>false]);
-$itemsCredit = Events::for_ga($basis('items'),Events::order(wc_get_order($taxed->get_id()),$credit),true);
-$totalCredit = Events::for_ga($basis('total'),Events::order(wc_get_order($taxed->get_id()),$credit),true);
-check_afw($gross['value']==127000 && $gross['items'][0]['price']==127000 && $gross['tax']==27000 && $itemsCredit['value']==12700
-    && $totalCredit['value']==12960 && Events::for_ga($basis('net'),Events::order($taxed))['value']==100000,'GA4 value bases for purchases and credits');
+$itemsCredit = Events::order($basis('items'),$credit);
+$totalCredit = Events::order($basis('total'),$credit);
+check_afw($gross['value']==100000 && $gross['items'][0]['price']==100000 && $gross['tax']==27000
+    && $gross['gross_items_value']==127000 && $itemsCredit['value']==10000 && $itemsCredit['gross_items_value']==12700
+    && $totalCredit['value']==10000 && $totalCredit['gross_order_value']==12960
+    && !isset(Events::order($basis('net'))['gross_items_value']),'gross metrics never change net GA4 purchases or credits');
+
+$mixed=wc_create_order();
+foreach ([2700,500] as $tax) {
+    $line=new WC_Order_Item_Product();
+    $line->set_product_id($p->get_id());
+    $line->set_quantity(1);
+    $line->set_subtotal(10000);
+    $line->set_total(10000);
+    $line->set_taxes(['total'=>[1=>$tax],'subtotal'=>[1=>$tax]]);
+    $mixed->add_item($line);
+}
+$mixed->set_cart_tax(3200);
+$mixed->set_total(23200);
+$mixed->update_meta_data('_afw_context',['ga_value'=>'items','ads_value'=>'items','meta_value'=>'items']);
+$mixed->save();
+$data=Events::order($mixed);
+$lines=$mixed->get_items();
+$first=reset($lines);
+$credit=wc_create_refund(['order_id'=>$mixed->get_id(),'amount'=>12700,'refund_payment'=>false,
+    'line_items'=>[$first->get_id()=>['qty'=>1,'refund_total'=>10000,'refund_tax'=>[1=>2700]]]]);
+$part=Events::order(wc_get_order($mixed->get_id()),$credit);
+check_afw($data['value']==20000 && $data['gross_items_value']==23200 && $data['items'][0]['price']==10000
+    && Events::conversion_value($mixed,$data,'ads')==23200 && Events::conversion_value($mixed,$data,'meta')==23200
+    && $part['value']==10000 && $part['tax']==2700 && $part['gross_items_value']==12700,
+    'mixed VAT uses actual refunded line tax, not a blended rate');
+$credit=wc_create_refund(['order_id'=>$mixed->get_id(),'amount'=>10500,'refund_payment'=>false]);
+$part=Events::order(wc_get_order($mixed->get_id()),$credit);
+check_afw($part['value']==10000 && $part['tax']==500 && $part['gross_items_value']==10500,'mixed VAT remaining balance');
 $s['ga_value']='total';
 update_option('afw_settings',$s,false);
 $requests=[];
@@ -420,8 +473,9 @@ $returned = array_values(array_filter($events,static fn($e)=>$e['name']==='refun
 $r = Storefront::receipt($o,AFW\consent());
 $s['ga_value']='net';
 update_option('afw_settings',$s,false);
-check_afw($bought['value']==43600 && $bought['items'][0]['price']==19000 && $returned['value']==1200
-    && $r['data']['value']==43600 && $r['metaItems'][0]['price']==19000,'GA4 total basis through Measurement Protocol and the receipt');
+check_afw($bought['value']==41000 && $bought['gross_order_value']==43600 && $bought['items'][0]['price']==19000
+    && $returned['value']==round(1200*41000/43600,wc_get_price_decimals()) && $returned['gross_order_value']==1200
+    && $r['data']['value']==41000 && $r['data']['gross_order_value']==43600,'GA4 net revenue with separate gross total via MP and receipt');
 check_afw(in_array('afw_purge_page_cache',apply_filters('cloudflare_purge_everything_actions',[]),true),'Cloudflare plugin purges with the page cache');
 $purged=0;
 $listener=static function () use (&$purged) { ++$purged; };
@@ -429,6 +483,9 @@ check_afw(Admin::apply_frontend(['mode'=>'live'],['mode'=>'live','mp'=>true,'ads
     && Admin::apply_frontend(['mode'=>'test'],['mode'=>'live'])==='manual','purge only when cached HTML changes');
 add_action('afw_purge_page_cache',$listener);
 check_afw(Admin::apply_frontend(['ga'=>'G-A1234'],['ga'=>'G-B1234'])==='cdn' && $purged===1,'CDN purge on a frontend change');
+check_afw(Admin::apply_frontend(['capi_funnel'=>false],['capi_funnel'=>true])==='cdn'
+    && Admin::apply_frontend(['enhanced_details'=>false],['enhanced_details'=>true])==='unchanged' && $purged===2,
+    'Meta funnel configuration purges cached pages, server-only Ads details do not');
 remove_action('afw_purge_page_cache',$listener);
 $wpdb->insert($table,['order_id'=>999999,'channel'=>'ga','kind'=>'purchase','source_id'=>0,'mode'=>AFW\settings()['mode'],
     'destination'=>'G-TEST123456','state'=>'pending','attempts'=>0,'due'=>time(),'created'=>time()]);
@@ -546,6 +603,81 @@ check_afw($idle===['cloudflare-idle'] && $working===['cdn'],'Cloudflare purge re
 
 $s['mode']='test';
 $s['mp']=$s['capi']=false;
+update_option('afw_settings',$s,false);
+// Non-purchase CAPI events use a separate short-lived queue and never hit the vendor here.
+$eventsTable=AFW\MetaQueue::table();
+$wpdb->query("DELETE FROM $eventsTable");
+$before=count($requests);
+$s['capi']=true;
+$s['capi_funnel']=false;
+$_COOKIE['cookieyes-consent']='consent:yes,action:yes,analytics:no,advertisement:yes';
+$_SERVER['REMOTE_ADDR']='192.0.2.3';
+$_SERVER['HTTP_USER_AGENT']='Synthetic browser';
+$_COOKIE['_fbp']='fb.1.1700000000000.123';
+$sid=wp_generate_uuid4();
+$_COOKIE['afw_meta_sid']=$sid;
+$basket=Events::basket([Events::item($v,2,19000)]);
+update_option('afw_settings',$s,false);
+check_afw(!AFW\Funnel::enabled() && AFW\Funnel::added($basket)==='','existing purchase-only CAPI remains opt-in');
+$s['capi_funnel']=true;
+update_option('afw_settings',$s,false);
+$mk=static fn($name,$proof)=>['name'=>$name,'proof'=>$proof,'id'=>wp_generate_uuid4()];
+$config=AFW\Funnel::config(['page'=>'checkout','cart'=>$basket]);
+$testPage=$mk('PageView',$config['page']);
+check_afw(AFW\Funnel::collect([$testPage],$sid)===200,'test mode accepts preview');
+AFW\MetaQueue::drain();
+check_afw($wpdb->get_var("SELECT state FROM $eventsTable")==='test' && !$wpdb->get_var("SELECT payload FROM $eventsTable") && count($requests)===$before,'test never stores or sends matching data');
+$s['mode']='live';
+update_option('afw_settings',$s,false);
+check_afw(AFW\Funnel::collect([$testPage],$sid)===403,'proof bound to mode');
+$config=AFW\Funnel::config(['page'=>'checkout','cart'=>$basket]);
+$view=AFW\Funnel::view(Events::item($v),$parent->get_id());
+$page=$mk('PageView',$config['page']);
+$events=[$page,$mk('ViewContent',$view),$mk('InitiateCheckout',$config['checkout']),$mk('AddPaymentInfo',$config['checkout'])];
+check_afw(AFW\Funnel::collect([$mk('Purchase',$view)],$sid)===400 && AFW\Funnel::collect([$mk('AddToCart',$view)],$sid)===400,'browser cannot claim WooCommerce events');
+check_afw(AFW\Funnel::collect([$mk('AddPaymentInfo',$view)],$sid)===403 && AFW\Funnel::collect([$mk('ViewContent',$view.'x')],$sid)===403,'reject scope mismatch and tampered snapshot');
+$_COOKIE['cookieyes-consent']='consent:yes,action:yes,analytics:yes,advertisement:no';
+check_afw(AFW\Funnel::collect($events,$sid)===403 && AFW\Funnel::added($basket)==='','no server relay without marketing permission');
+$_COOKIE['cookieyes-consent']='consent:yes,action:yes,analytics:no,advertisement:yes';
+$cartId=AFW\Funnel::added($basket);
+check_afw(wp_is_uuid($cartId,4) && AFW\Funnel::collect($events,$sid)===200 && AFW\Funnel::collect($events,$sid)===200,'accept validated funnel batch');
+check_afw(count($requests)===$before && (int)$wpdb->get_var("SELECT COUNT(*) FROM $eventsTable")===5 && as_has_scheduled_action('afw_meta_drain',[],'afw'),'no synchronous API call, replay deduplicated and work scheduled');
+check_afw(!str_contains($wpdb->get_var("SELECT payload FROM $eventsTable LIMIT 1"),'Synthetic browser'),'matching data sealed while queued');
+$due=static function () use ($wpdb,$eventsTable) {
+    $wpdb->query("UPDATE $eventsTable SET due=0 WHERE state='pending'");
+    AFW\MetaQueue::drain();
+};
+$due();
+$sent=end($requests)['data'];
+check_afw(count($sent)===5 && count($requests)===$before+1 && !$wpdb->get_var("SELECT COUNT(*) FROM $eventsTable WHERE state!='pending'"),'partial Meta acknowledgement never marks entire batch sent');
+$byName=array_column($sent,null,'event_name');
+check_afw($byName['AddToCart']['event_id']===$cartId && $byName['PageView']['event_id']===$page['id'] && $byName['ViewContent']['custom_data']['content_ids']===[(string)$v->get_id()] && $byName['InitiateCheckout']['custom_data']['value']==38000,'server IDs match, variation and basket verified');
+check_afw($byName['AddPaymentInfo']['user_data']['fbp']===$_COOKIE['_fbp'] && !str_contains(json_encode($sent),'wc_order_') && !isset($byName['PageView']['custom_data']),'safe page payload and matching cookie');
+$ack=static fn()=>['response'=>['code'=>200],'body'=>'{"events_received":5}'];
+add_filter('pre_http_request',$ack,110);
+$due();
+remove_filter('pre_http_request',$ack,110);
+check_afw(!array_diff(array_column($sent,'event_id'),array_column(end($requests)['data'],'event_id')) && (int)$wpdb->get_var("SELECT COUNT(*) FROM $eventsTable WHERE state='sent' AND payload=''")===5,'identical IDs after retry, payload erased');
+$more=$mk('PageView',$config['page']);
+AFW\Funnel::collect([$more],$sid);
+$visitor=$wpdb->get_var("SELECT visitor FROM $eventsTable WHERE state='pending'");
+AFW\MetaQueue::revoke($visitor);
+$before=count($requests);
+$due();
+check_afw(count($requests)===$before && AFW\Funnel::collect([$more],$sid)!==200 && !$wpdb->get_var("SELECT COUNT(*) FROM $eventsTable"),'revoke clears pending and prevents late replay');
+$sid=wp_generate_uuid4();
+AFW\Funnel::collect([$more],$sid);
+$wpdb->query("UPDATE $eventsTable SET created=1");
+$due();
+check_afw(count($requests)===$before && !$wpdb->get_var("SELECT COUNT(*) FROM $eventsTable"),'expired events never sent');
+AFW\Funnel::collect([$more],$sid);
+$s['pixel']='987654321';
+update_option('afw_settings',$s,false);
+$due();
+check_afw(count($requests)===$before && AFW\Funnel::collect([$more],$sid)===403,'pixel change discards pending and rejects cached page');
+$s['mode']='test';
+$s['pixel']='123456789';
+$s['mp']=$s['capi']=$s['capi_funnel']=false;
 update_option('afw_settings',$s,false);
 echo 'HPOS='.(int)\Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled().PHP_EOL;
 echo 'Simple='.$p->get_id().PHP_EOL;
